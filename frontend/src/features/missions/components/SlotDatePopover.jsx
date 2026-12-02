@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Calendar, Clock, Trash2, Check, X, Tag, AlertCircle } from 'lucide-react';
 import { Button, Input } from '../../../shared/components/ui';
+import {
+  LIVE_TIME_SELECT_OPTIONS,
+  isLiveContentType,
+  normalizeLiveTimeWindow,
+} from '../../../shared/utils/liveTimeWindows';
 
 export const SlotDatePopover = ({
   slot,
@@ -22,9 +27,10 @@ export const SlotDatePopover = ({
 
   useEffect(() => {
     if (slot) {
+      const nextType = slot.content_type || 'photo';
       setPlannedDate(slot.planned_date_str || (slot.planned_date ? slot.planned_date.split('T')[0] : ''));
-      setContentType(slot.content_type || 'photo');
-      setTimeWindow(slot.time_window || '');
+      setContentType(nextType);
+      setTimeWindow(normalizeLiveTimeWindow(slot.time_window, nextType));
       setNotes(slot.notes || '');
       setError(null);
     }
@@ -58,7 +64,9 @@ export const SlotDatePopover = ({
         id: slot.id,
         planned_date: plannedDate,
         content_type: contentType,
-        time_window: timeWindow,
+        time_window: isLiveContentType(contentType)
+          ? normalizeLiveTimeWindow(timeWindow, 'live') || 'LM: 10-12'
+          : '',
         notes,
       });
       onClose();
@@ -216,7 +224,14 @@ export const SlotDatePopover = ({
                   <button
                     key={f.type}
                     type="button"
-                    onClick={() => setContentType(f.type)}
+                    onClick={() => {
+                      setContentType(f.type);
+                      if (isLiveContentType(f.type)) {
+                        setTimeWindow((prev) => normalizeLiveTimeWindow(prev, 'live') || 'LM: 10-12');
+                      } else {
+                        setTimeWindow('');
+                      }
+                    }}
                     style={{
                       padding: '8px 10px',
                       borderRadius: '8px',
@@ -241,19 +256,63 @@ export const SlotDatePopover = ({
             </div>
           </div>
 
-          {/* Time Window (Optional) */}
+          {/* Time Window: 3 fixed choices for Live, none for Photo/Video */}
           <div style={{ marginBottom: '14px' }}>
             <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '6px' }}>
-              Time Window (Optional)
+              Time Window
             </label>
-            <Input
-              type="text"
-              placeholder="e.g. 10:00 AM, Evening, Prime Time"
-              value={timeWindow}
-              onChange={(e) => setTimeWindow(e.target.value)}
-              className="m-0"
-              style={{ height: '38px' }}
-            />
+            {isLiveContentType(contentType) ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                  {LIVE_TIME_SELECT_OPTIONS.map((opt) => {
+                    const isSelected = normalizeLiveTimeWindow(timeWindow, 'live') === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setTimeWindow(opt.value)}
+                        style={{
+                          padding: '8px 6px',
+                          borderRadius: '8px',
+                          border: isSelected ? '2px solid #2563eb' : '1px solid #cbd5e1',
+                          backgroundColor: isSelected ? '#eff6ff' : '#ffffff',
+                          color: isSelected ? '#1d4ed8' : '#475569',
+                          fontWeight: isSelected ? 700 : 600,
+                          fontSize: '12px',
+                          cursor: 'pointer',
+                          textAlign: 'center',
+                          transition: 'all 0.15s ease',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <Input
+                  type="text"
+                  placeholder="Or custom time (e.g. 13:00-15:00)"
+                  value={timeWindow || ''}
+                  onChange={(e) => setTimeWindow(e.target.value)}
+                  className="m-0"
+                  style={{ height: '36px', fontSize: '12.5px' }}
+                />
+              </div>
+            ) : (
+              <Input
+                type="text"
+                placeholder="No fixed time"
+                value=""
+                disabled
+                className="m-0"
+                style={{
+                  height: '38px',
+                  backgroundColor: '#f8fafc',
+                  color: '#94a3b8',
+                  cursor: 'not-allowed',
+                }}
+              />
+            )}
           </div>
 
           {/* Notes / Instructions (Optional) */}

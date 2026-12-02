@@ -72,12 +72,17 @@ export const isPostInDateRange = (post, filterKey, customStart, customEnd) => {
     }
     case 'custom': {
       if (!customStart && !customEnd) return true;
-      if (customStart) {
-        const start = new Date(customStart + 'T00:00:00');
+      let effectiveStart = customStart || customEnd;
+      let effectiveEnd = customEnd || customStart;
+      if (effectiveStart > effectiveEnd) {
+        [effectiveStart, effectiveEnd] = [effectiveEnd, effectiveStart];
+      }
+      if (effectiveStart) {
+        const start = new Date(effectiveStart + 'T00:00:00');
         if (postDate < start) return false;
       }
-      if (customEnd) {
-        const end = new Date(customEnd + 'T23:59:59.999');
+      if (effectiveEnd) {
+        const end = new Date(effectiveEnd + 'T23:59:59.999');
         if (postDate > end) return false;
       }
       return true;
@@ -85,6 +90,131 @@ export const isPostInDateRange = (post, filterKey, customStart, customEnd) => {
     default:
       return true;
   }
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const formatYMD = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+/**
+ * Resolves any date filter preset or custom range into canonical [startDate, endDate] (YYYY-MM-DD)
+ * bounds plus modalMonth/modalYear. Single-day presets (Today/Yesterday) and single-day custom
+ * picks normalize so startDate === endDate.
+ */
+export const resolveFilterDateRange = (filterKey, customStart = '', customEnd = '') => {
+  const now = new Date();
+  const currentMonth = now.getMonth() + 1;
+  const currentYear = now.getFullYear();
+
+  const parseMonthYear = (ymd) => {
+    if (!ymd || typeof ymd !== 'string') return null;
+    const parts = ymd.split('T')[0].split('-');
+    if (parts.length >= 2) {
+      const y = parseInt(parts[0], 10);
+      const m = parseInt(parts[1], 10);
+      if (!isNaN(y) && !isNaN(m) && m >= 1 && m <= 12) {
+        return { month: m, year: y };
+      }
+    }
+    return null;
+  };
+
+  let startDate = null;
+  let endDate = null;
+  let isAllTime = false;
+
+  switch (filterKey) {
+    case 'today': {
+      const ymd = formatYMD(now);
+      startDate = ymd;
+      endDate = ymd;
+      break;
+    }
+    case 'yesterday': {
+      const yest = new Date(currentYear, now.getMonth(), now.getDate() - 1);
+      const ymd = formatYMD(yest);
+      startDate = ymd;
+      endDate = ymd;
+      break;
+    }
+    case 'this_week': {
+      const day = now.getDay();
+      const diffToMonday = day === 0 ? -6 : 1 - day;
+      const monday = new Date(currentYear, now.getMonth(), now.getDate() + diffToMonday);
+      const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+      startDate = formatYMD(monday);
+      endDate = formatYMD(sunday);
+      break;
+    }
+    case '7days': {
+      const start = new Date(currentYear, now.getMonth(), now.getDate() - 6);
+      startDate = formatYMD(start);
+      endDate = formatYMD(now);
+      break;
+    }
+    case 'this_month': {
+      const start = new Date(currentYear, now.getMonth(), 1);
+      const end = new Date(currentYear, now.getMonth() + 1, 0);
+      startDate = formatYMD(start);
+      endDate = formatYMD(end);
+      break;
+    }
+    case 'last_month': {
+      const start = new Date(currentYear, now.getMonth() - 1, 1);
+      const end = new Date(currentYear, now.getMonth(), 0);
+      startDate = formatYMD(start);
+      endDate = formatYMD(end);
+      break;
+    }
+    case '30days': {
+      const start = new Date(currentYear, now.getMonth(), now.getDate() - 29);
+      startDate = formatYMD(start);
+      endDate = formatYMD(now);
+      break;
+    }
+    case '90days': {
+      const start = new Date(currentYear, now.getMonth(), now.getDate() - 89);
+      startDate = formatYMD(start);
+      endDate = formatYMD(now);
+      break;
+    }
+    case 'this_year': {
+      startDate = `${currentYear}-01-01`;
+      endDate = `${currentYear}-12-31`;
+      break;
+    }
+    case 'custom': {
+      if (!customStart && !customEnd) {
+        isAllTime = true;
+      } else {
+        let s = customStart || customEnd;
+        let e = customEnd || customStart;
+        if (s > e) {
+          [s, e] = [e, s];
+        }
+        startDate = s;
+        endDate = e;
+      }
+      break;
+    }
+    case 'all':
+    default: {
+      isAllTime = true;
+      break;
+    }
+  }
+
+  const anchor = parseMonthYear(endDate) || parseMonthYear(startDate) || {
+    month: currentMonth,
+    year: currentYear,
+  };
+
+  return {
+    startDate,
+    endDate,
+    isAllTime,
+    modalMonth: anchor.month,
+    modalYear: anchor.year,
+  };
 };
 
 export const DateRangeFilter = ({
@@ -168,8 +298,15 @@ export const DateRangeFilter = ({
 
   const handleApplyCustom = (e) => {
     e.preventDefault();
+    let resolvedStart = localStart || localEnd || '';
+    let resolvedEnd = localEnd || localStart || '';
+    if (resolvedStart && resolvedEnd && resolvedStart > resolvedEnd) {
+      [resolvedStart, resolvedEnd] = [resolvedEnd, resolvedStart];
+    }
+    setLocalStart(resolvedStart);
+    setLocalEnd(resolvedEnd);
     if (onCustomRangeChange) {
-      onCustomRangeChange({ start: localStart, end: localEnd });
+      onCustomRangeChange({ start: resolvedStart, end: resolvedEnd });
     }
     onChange('custom');
     setIsOpen(false);
@@ -190,11 +327,13 @@ export const DateRangeFilter = ({
   let displayLabel = selectedPreset?.label || 'This Month';
   if (value === 'custom') {
     if (customRange.start && customRange.end) {
-      displayLabel = `${customRange.start} → ${customRange.end}`;
+      displayLabel = customRange.start === customRange.end
+        ? customRange.start
+        : `${customRange.start} → ${customRange.end}`;
     } else if (customRange.start) {
-      displayLabel = `From ${customRange.start}`;
+      displayLabel = customRange.start;
     } else if (customRange.end) {
-      displayLabel = `Until ${customRange.end}`;
+      displayLabel = customRange.end;
     } else {
       displayLabel = 'Custom Range';
     }

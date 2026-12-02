@@ -1,23 +1,27 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Target,
   CheckCircle2,
   Clock,
   Calendar,
   Plus,
-  RefreshCw,
-  Search,
   ChevronRight,
-  ChevronLeft,
   Eye,
   TrendingUp,
   Maximize2,
   Minimize2,
   Edit3,
   Layers,
+  RotateCcw,
 } from 'lucide-react';
-import { Input, Select, Button, Skeleton, TablePagination } from '../../../shared/components/ui';
+import { Input, Select, Button, Skeleton, TablePagination, DateRangeFilter } from '../../../shared/components/ui';
+import { isPostInDateRange, resolveFilterDateRange } from '../../../shared/components/ui/DateRangeFilter';
+import { useUrlFilters } from '../../../shared/hooks/useUrlFilters';
+import {
+  buildBrandFilterSearchParams,
+  formatFilterPeriodLabel,
+} from '../../../shared/utils/brandFilterOptions';
 import { BrandUnifiedTableSkeleton } from '../../../shared/components/skeletons';
 import * as missionApi from '../api/missionApi';
 import { useBrands, useMonthAudit, useCalendarSlots, useBrandStats } from '../../../shared/hooks/queries';
@@ -29,31 +33,80 @@ import { invalidateMissionCaches } from '../../../shared/utils/cacheSync';
 // Legacy helper for backwards compatibility (no-op since TanStack Query manages cache)
 export const clearHubCache = () => {};
 
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
 export const BrandUnifiedExpandableHub = () => {
   const navigate = useNavigate();
+  const location = useLocation();
 
-  // Active Month & Year
-  const [currentDate, setCurrentDate] = useState(() => {
-    const d = new Date();
-    d.setDate(1);
-    return d;
+  // URL-synced filters (Date range, status, sort, search)
+  const { filters, setFilter, setFilters, resetFilters } = useUrlFilters({
+    range: 'this_month',
+    start: '',
+    end: '',
+    status: 'active_brands',
+    sort: 'brand_name',
+    search: '',
+  }, {
+    debouncedKeys: ['search'],
+    debounceDelay: 300,
+    pageKey: null,
   });
 
-  const month = currentDate.getMonth() + 1;
-  const year = currentDate.getFullYear();
-  const monthNames = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December'
-  ];
+  const {
+    range: timeFilter,
+    start: customStart,
+    end: customEnd,
+    status: statusFilter,
+    sort: sortBy,
+    search: searchTerm,
+  } = filters;
 
-  // TanStack Query: Master Brands, Monthly Audit, Calendar Slots, and Brand Stats
+  const customRange = useMemo(() => ({
+    start: customStart,
+    end: customEnd,
+  }), [customStart, customEnd]);
+
+  // Normalize active date filter into canonical [startDate, endDate] bounds (or all-time)
+  const resolvedDateRange = useMemo(
+    () => resolveFilterDateRange(timeFilter, customStart, customEnd),
+    [timeFilter, customStart, customEnd]
+  );
+  const { modalMonth: month, modalYear: year } = resolvedDateRange;
+  const monthNames = MONTH_NAMES;
+
+  const missionFilterParams = useMemo(() => {
+    if (resolvedDateRange.isAllTime || timeFilter === 'all') {
+      return { range: 'all' };
+    }
+    return {
+      startDate: resolvedDateRange.startDate,
+      endDate: resolvedDateRange.endDate,
+    };
+  }, [resolvedDateRange.isAllTime, resolvedDateRange.startDate, resolvedDateRange.endDate, timeFilter]);
+
+  const planPeriod = useMemo(
+    () => formatFilterPeriodLabel(timeFilter, resolvedDateRange),
+    [timeFilter, resolvedDateRange]
+  );
+
+  // TanStack Query: Master Brands, Audit, Slots, and Brand Stats for [startDate, endDate] or all time
   const { data: allMasterBrands = [] } = useBrands();
-  const { data: rawAudit = [], isLoading: auditLoading } = useMonthAudit(month, year);
-  const { data: rawSlots = [], isLoading: slotsLoading } = useCalendarSlots('all', month, year);
+  const { data: rawAudit = [], isLoading: auditLoading } = useMonthAudit(missionFilterParams);
+  const { data: rawSlots = [], isLoading: slotsLoading } = useCalendarSlots('all', missionFilterParams);
 
-  const startOfMonth = useMemo(() => new Date(year, month - 1, 1).toISOString(), [year, month]);
-  const endOfMonth = useMemo(() => new Date(year, month, 0, 23, 59, 59, 999).toISOString(), [year, month]);
-  const statsParams = useMemo(() => ({ startDate: startOfMonth, endDate: endOfMonth }), [startOfMonth, endOfMonth]);
+  const statsParams = useMemo(() => {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Phnom_Penh';
+    return {
+      range: timeFilter,
+      startDate: timeFilter === 'custom' ? (resolvedDateRange.startDate || undefined) : (customRange.start || undefined),
+      endDate: timeFilter === 'custom' ? (resolvedDateRange.endDate || undefined) : (customRange.end || undefined),
+      timezone: tz,
+    };
+  }, [timeFilter, customRange.start, customRange.end, resolvedDateRange.startDate, resolvedDateRange.endDate]);
   const { data: statsList = [], isLoading: statsLoading } = useBrandStats(statsParams);
 
   const loading = auditLoading || slotsLoading || statsLoading;
@@ -69,11 +122,6 @@ export const BrandUnifiedExpandableHub = () => {
   useEffect(() => {
     setAllSlots(rawSlots);
   }, [rawSlots]);
-
-  // Filters & State
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState('active_brands'); // 'active_brands' | 'planned' | 'on_track' | 'at_risk' | 'completed' | 'all'
-  const [sortBy, setSortBy] = useState('brand_name'); // 'brand_name' (default) | 'views_desc' | 'reach_desc' | 'completion' | 'slots'
 
   // Expanded Rows State (Set of brand_ids)
   const [expandedBrandIds, setExpandedBrandIds] = useState(() => new Set());
@@ -113,6 +161,38 @@ export const BrandUnifiedExpandableHub = () => {
     }
   };
 
+  const handleTimeFilterChange = (newVal) => {
+    if (newVal === 'custom') {
+      setFilter('range', 'custom');
+    } else {
+      setFilters({ range: newVal, start: '', end: '' });
+    }
+    setCurrentPage(1);
+  };
+
+  const handleCustomRangeChange = (range) => {
+    const hasBounds = Boolean(range?.start || range?.end);
+    setFilters({
+      ...(hasBounds ? { range: 'custom' } : {}),
+      start: range?.start || '',
+      end: range?.end || '',
+    });
+    setCurrentPage(1);
+  };
+
+  const hasActiveFilters =
+    timeFilter !== 'this_month' ||
+    customStart !== '' ||
+    customEnd !== '' ||
+    statusFilter !== 'active_brands' ||
+    sortBy !== 'brand_name' ||
+    Boolean(searchTerm.trim());
+
+  const handleResetFilters = () => {
+    resetFilters();
+    setCurrentPage(1);
+  };
+
   // Merge Brands, Missions, and Performance Analytics
   const mergedBrands = useMemo(() => {
     const auditMap = new Map();
@@ -138,10 +218,15 @@ export const BrandUnifiedExpandableHub = () => {
       const stats = statsMap.get(bId);
       const slots = slotsMap.get(bId) || [];
 
-      const postsCount = stats ? (stats.posts_count || stats.total_posts || 0) : 0;
-      const viewsCount = stats ? (stats.views_count || stats.total_views || 0) : 0;
-      const reachCount = stats ? (stats.reach_count || stats.total_reach || 0) : 0;
-      const engagementCount = stats ? (stats.engagement_count || stats.total_engagement || 0) : 0;
+      const rawPosts = stats?.posts || [];
+      const matchingPosts = rawPosts.filter((p) =>
+        isPostInDateRange(p, timeFilter, customRange.start, customRange.end)
+      );
+
+      const postsCount = matchingPosts.length;
+      const viewsCount = matchingPosts.reduce((sum, p) => sum + (Number(p.views_count) || 0), 0);
+      const reachCount = matchingPosts.reduce((sum, p) => sum + (Number(p.reach_count) || 0), 0);
+      const engagementCount = matchingPosts.reduce((sum, p) => sum + (Number(p.engagement) || 0), 0);
 
       const imageUrl = b.image_url || b.logo_url || b.logo || (stats && (stats.image_url || stats.logo_url));
 
@@ -252,7 +337,16 @@ export const BrandUnifiedExpandableHub = () => {
     });
 
     return list;
-  }, [allMasterBrands, auditList, allSlots, statsList, month, year]);
+  }, [
+    allMasterBrands,
+    auditList,
+    allSlots,
+    statsList,
+    month,
+    year,
+    timeFilter,
+    customRange,
+  ]);
 
   // Filtered & Sorted Brands
   const filteredBrands = useMemo(() => {
@@ -266,7 +360,7 @@ export const BrandUnifiedExpandableHub = () => {
 
     // Status filter
     if (statusFilter === 'active_brands') {
-      // Brand ទាំងអស់ដែលមានការផុស ឬមាន Plan ក្នុងខែនេះ
+      // Brand ទាំងអស់ដែលមានការផុស ឬមាន Plan ក្នុងរយៈពេលនេះ
       result = result.filter((b) => (b.posts_count > 0) || (b.has_blueprint && b.total_slots > 0));
     } else if (statusFilter === 'fully_scheduled') {
       result = result.filter((b) => b.has_blueprint && b.total_slots > 0 && (b.is_fully_scheduled || (b.covered_slots || 0) >= b.total_slots));
@@ -439,30 +533,20 @@ export const BrandUnifiedExpandableHub = () => {
     if (res?.data) {
       setAllSlots((prev) => [...prev, res.data]);
     }
-    const updatedAudit = await missionApi.getMonthAudit(month, year);
+    const updatedAudit = await missionApi.getMonthAudit(missionFilterParams);
     if (updatedAudit) setAuditList(updatedAudit);
   };
 
-  // Month Navigation
-  const handlePrevMonth = () => {
-    const prev = new Date(currentDate);
-    prev.setMonth(prev.getMonth() - 1);
-    setCurrentDate(prev);
-    setCurrentPage(1);
-  };
-
-  const handleNextMonth = () => {
-    const next = new Date(currentDate);
-    next.setMonth(next.getMonth() + 1);
-    setCurrentDate(next);
-    setCurrentPage(1);
-  };
-
-  const handleCurrentMonth = () => {
-    const d = new Date();
-    d.setDate(1);
-    setCurrentDate(d);
-    setCurrentPage(1);
+  // Navigation helpers preserving active date filter
+  const handleNavigateToBrand = (brandId) => {
+    const params = buildBrandFilterSearchParams({
+      timeFilter,
+      customRange,
+    });
+    const q = params.toString() ? `?${params.toString()}` : '';
+    navigate(`/stats/brands/${brandId}${q}`, {
+      state: { from: location.pathname + location.search },
+    });
   };
 
   // Multi-select for Combined View Handlers
@@ -499,7 +583,14 @@ export const BrandUnifiedExpandableHub = () => {
 
   const handleViewCombined = () => {
     if (selectedBrandIds.length === 0) return;
-    navigate(`/stats/brands/combined?ids=${selectedBrandIds.join(',')}`);
+    const params = buildBrandFilterSearchParams({
+      timeFilter,
+      customRange,
+      extraParams: { ids: selectedBrandIds.join(',') },
+    });
+    navigate(`/stats/brands/combined?${params.toString()}`, {
+      state: { from: location.pathname + location.search },
+    });
   };
 
   // Helper Badge Style for deliverables chips
@@ -623,7 +714,7 @@ export const BrandUnifiedExpandableHub = () => {
           borderRadius: '12px',
           border: '1px solid #e2e8f0',
           boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)',
-          overflow: 'hidden',
+          overflow: 'visible',
         }}
       >
         {/* TOOLBAR HEADER ROW */}
@@ -631,6 +722,8 @@ export const BrandUnifiedExpandableHub = () => {
           style={{
             padding: '14px 18px',
             borderBottom: '1px solid #e2e8f0',
+            borderTopLeftRadius: '12px',
+            borderTopRightRadius: '12px',
             backgroundColor: '#ffffff',
             display: 'flex',
             flexWrap: 'wrap',
@@ -639,20 +732,20 @@ export const BrandUnifiedExpandableHub = () => {
             gap: '12px',
           }}
         >
-          {/* Left: Search & Filter */}
+          {/* Left: Search, Status & Sort */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '260px', flexWrap: 'wrap' }}>
-            <div style={{ flex: 1, minWidth: '180px', maxWidth: '280px' }}>
+            <div style={{ flex: 1, minWidth: '180px', maxWidth: '260px' }}>
               <Input
                 type="search"
                 placeholder="Search brands..."
                 value={searchTerm}
                 onChange={(e) => {
-                  setSearchTerm(e.target.value);
+                  setFilter('search', e.target.value);
                   setCurrentPage(1);
                 }}
                 isClearable
                 onClear={() => {
-                  setSearchTerm('');
+                  setFilter('search', '');
                   setCurrentPage(1);
                 }}
                 className="m-0"
@@ -667,10 +760,11 @@ export const BrandUnifiedExpandableHub = () => {
                 options={statusOptions}
                 onChange={(e) => {
                   const val = e && typeof e === 'object' && 'target' in e ? e.target.value : e;
-                  setStatusFilter(val);
+                  setFilter('status', val);
                   setCurrentPage(1);
                 }}
                 placeholder="Campaign Status"
+                isClearable={false}
               />
             </div>
 
@@ -681,14 +775,15 @@ export const BrandUnifiedExpandableHub = () => {
                 options={sortOptions}
                 onChange={(e) => {
                   const val = e && typeof e === 'object' && 'target' in e ? e.target.value : e;
-                  setSortBy(val);
+                  setFilter('sort', val);
                 }}
                 placeholder="Sort by"
+                isClearable={false}
               />
             </div>
           </div>
 
-          {/* Right: Month Navigation, Expand/Collapse Toggle & Blueprint Button */}
+          {/* Right: Expand/Collapse Toggle, Date Range Filter & Blueprint Button */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {/* Expand / Collapse All */}
             <Button
@@ -710,58 +805,15 @@ export const BrandUnifiedExpandableHub = () => {
               {expandedBrandIds.size > 0 ? 'Collapse All' : 'Expand All'}
             </Button>
 
-            {/* Month & Year Navigation (Fixed width so it doesn't jump or resize between months) */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                backgroundColor: '#f8fafc',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                height: '38px',
-                width: '185px',
-                minWidth: '185px',
-                padding: '0 4px',
-                boxSizing: 'border-box',
-              }}
-            >
-              <Button
-                variant="text"
-                size="sm"
-                onClick={handlePrevMonth}
-                style={{ minWidth: '28px', height: '28px', padding: '0 6px', color: '#475569' }}
-                title="Previous Month"
-              >
-                <ChevronLeft size={15} />
-              </Button>
-              <span
-                onClick={handleCurrentMonth}
-                style={{
-                  flex: 1,
-                  textAlign: 'center',
-                  padding: '0 4px',
-                  fontSize: '12.5px',
-                  fontWeight: '700',
-                  color: '#1e293b',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                title="Click to reset to current month"
-              >
-                {monthNames[month - 1]} {year}
-              </span>
-              <Button
-                variant="text"
-                size="sm"
-                onClick={handleNextMonth}
-                style={{ minWidth: '28px', height: '28px', padding: '0 6px', color: '#475569' }}
-                title="Next Month"
-              >
-                <ChevronRight size={15} />
-              </Button>
-            </div>
+            {/* Smart Date Range Filter */}
+            <DateRangeFilter
+              value={timeFilter}
+              onChange={handleTimeFilterChange}
+              customRange={customRange}
+              onCustomRangeChange={handleCustomRangeChange}
+              minWidth="150px"
+              align="auto"
+            />
 
             {/* Plan Brand Blueprint Button */}
             <Button
@@ -800,9 +852,9 @@ export const BrandUnifiedExpandableHub = () => {
               <Target size={36} color="#94a3b8" style={{ margin: '0 auto 12px' }} />
               <div style={{ fontSize: '15px', fontWeight: '700', color: '#1e293b' }}>
                 {statusFilter === 'active_brands'
-                  ? `No active brands (posts or plans) found for ${monthNames[month - 1]} ${year}`
+                  ? `No active brands (posts or plans) found for ${planPeriod.shortLabel}`
                   : statusFilter === 'planned'
-                    ? `No campaign blueprints set for ${monthNames[month - 1]} ${year}`
+                    ? `No campaign deliverables set for ${planPeriod.shortLabel}`
                     : 'No brands match your filter'}
               </div>
               <div style={{ fontSize: '13px', color: '#94a3b8', marginTop: '4px', maxWidth: '420px', margin: '4px auto 16px' }}>
@@ -810,23 +862,34 @@ export const BrandUnifiedExpandableHub = () => {
                   ? 'Click below to set up a brand schedule blueprint, or switch to view the entire brand catalog.'
                   : 'Try adjusting your search query or filter.'}
               </div>
-              {(statusFilter === 'active_brands' || statusFilter === 'planned') && (
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                  <Button
-                    variant="primary"
-                    startIcon={<Plus size={14} />}
-                    onClick={() => setActiveBlueprintModal({ isOpen: true, brandId: null })}
-                  >
-                    Plan a Campaign Blueprint
-                  </Button>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                {hasActiveFilters && (
                   <Button
                     variant="outline"
-                    onClick={() => setStatusFilter('all')}
+                    startIcon={<RotateCcw size={13} />}
+                    onClick={handleResetFilters}
                   >
-                    View All Catalog Brands ({mergedBrands.length})
+                    Reset Filters
                   </Button>
-                </div>
-              )}
+                )}
+                {(statusFilter === 'active_brands' || statusFilter === 'planned') && (
+                  <>
+                    <Button
+                      variant="primary"
+                      startIcon={<Plus size={14} />}
+                      onClick={() => setActiveBlueprintModal({ isOpen: true, brandId: null })}
+                    >
+                      Plan a Campaign Blueprint
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => setFilter('status', 'all')}
+                    >
+                      View All Catalog Brands ({mergedBrands.length})
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
           ) : (
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -941,7 +1004,7 @@ export const BrandUnifiedExpandableHub = () => {
                           <div
                             onClick={(e) => {
                               e.stopPropagation();
-                              navigate(`/stats/brands/${brand.brand_id}`);
+                              handleNavigateToBrand(brand.brand_id);
                             }}
                             style={{
                               display: 'inline-flex',
@@ -1096,7 +1159,7 @@ export const BrandUnifiedExpandableHub = () => {
                               variant="outline"
                               size="sm"
                               startIcon={<Eye size={12} />}
-                              onClick={() => navigate(`/stats/brands/${brand.brand_id}`)}
+                              onClick={() => handleNavigateToBrand(brand.brand_id)}
                               style={{ height: '30px', fontSize: '11.5px', padding: '0 8px', borderRadius: '6px' }}
                               title="View full Brand Detail Analytics"
                             >
@@ -1135,7 +1198,7 @@ export const BrandUnifiedExpandableHub = () => {
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
                                   <div style={{ fontSize: '13px', fontWeight: '800', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                     <Target size={15} color="#2563eb" />
-                                    <span>{monthNames[month - 1]} Campaign Deliverables</span>
+                                    <span>Campaign Deliverables • {planPeriod.shortLabel}</span>
                                   </div>
 
                                   {/* Format Quotas Breakdown */}
@@ -1198,12 +1261,19 @@ export const BrandUnifiedExpandableHub = () => {
                                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
                                   {brandSlots.map((slot) => {
                                     const style = getDeliverableChipStyle(slot.content_type);
-                                    const isDone = slot.computed_status === 'completed';
+                                    const isDone = slot.computed_status === 'completed' || slot.computed_status === 'compensated';
                                     const isMissed = slot.computed_status === 'missed';
 
                                     const dateObj = slot.planned_date_str ? new Date(slot.planned_date_str + 'T00:00:00') : null;
+                                    const includeYear =
+                                      timeFilter === 'all' ||
+                                      (dateObj && dateObj.getFullYear() !== new Date().getFullYear());
                                     const formattedDate = dateObj && !isNaN(dateObj.getTime())
-                                      ? dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+                                      ? dateObj.toLocaleDateString('en-US', {
+                                        month: 'short',
+                                        day: 'numeric',
+                                        ...(includeYear ? { year: 'numeric' } : {}),
+                                      })
                                       : (slot.planned_date_str || 'No date');
 
                                     return (

@@ -19,8 +19,14 @@ export const queryKeys = {
   missions: {
     all: ['missions'],
     brands: (month, year) => ['missions', 'brands', { month, year }],
-    slots: (brandId = 'all', month, year) => ['missions', 'slots', { brandId: String(brandId), month, year }],
-    audit: (month, year) => ['missions', 'audit', { month, year }],
+    slots: (brandId = 'all', monthOrFilter, year) =>
+      typeof monthOrFilter === 'object' && monthOrFilter !== null
+        ? ['missions', 'slots', { brandId: String(brandId), ...monthOrFilter }]
+        : ['missions', 'slots', { brandId: String(brandId), month: monthOrFilter, year }],
+    audit: (monthOrFilter, year) =>
+      typeof monthOrFilter === 'object' && monthOrFilter !== null
+        ? ['missions', 'audit', monthOrFilter]
+        : ['missions', 'audit', { month: monthOrFilter, year }],
   },
   statistics: {
     all: ['statistics'],

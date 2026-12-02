@@ -2,9 +2,22 @@ const missionsService = require('./missions.service');
 
 const getMission = async (req, res, next) => {
   try {
-    const { brand_id, month, year } = req.query;
-    if (!brand_id || !month || !year) {
-      return res.status(400).json({ error: 'brand_id, month, and year are required query parameters' });
+    const { brand_id, month, year, startDate, endDate, range } = req.query;
+    if (!brand_id) {
+      return res.status(400).json({ error: 'brand_id is a required query parameter' });
+    }
+
+    if (startDate || endDate || range === 'all') {
+      const mission = await missionsService.getMissionProgressByRange(parseInt(brand_id, 10), {
+        startDate: startDate || null,
+        endDate: endDate || null,
+        range: range || null,
+      });
+      return res.json({ data: mission });
+    }
+
+    if (!month || !year) {
+      return res.status(400).json({ error: 'month and year (or startDate/endDate/range=all) are required query parameters' });
     }
 
     const mission = await missionsService.getMissionWithProgress(parseInt(brand_id, 10), parseInt(month, 10), parseInt(year, 10));
@@ -16,9 +29,19 @@ const getMission = async (req, res, next) => {
 
 const getCalendarSlots = async (req, res, next) => {
   try {
-    const { brand_id, month, year } = req.query;
+    const { brand_id, month, year, startDate, endDate, range } = req.query;
+
+    if (startDate || endDate || range === 'all') {
+      const slots = await missionsService.getCalendarSlotsByRange(brand_id || 'all', {
+        startDate: startDate || null,
+        endDate: endDate || null,
+        range: range || null,
+      });
+      return res.json({ data: slots });
+    }
+
     if (!month || !year) {
-      return res.status(400).json({ error: 'month and year are required query parameters' });
+      return res.status(400).json({ error: 'month and year (or startDate/endDate/range=all) are required query parameters' });
     }
 
     const slots = await missionsService.getCalendarSlots(brand_id, parseInt(month, 10), parseInt(year, 10));
@@ -52,9 +75,19 @@ const saveMission = async (req, res, next) => {
 
 const getMonthAudit = async (req, res, next) => {
   try {
-    const { month, year } = req.query;
+    const { month, year, startDate, endDate, range } = req.query;
+
+    if (startDate || endDate || range === 'all') {
+      const audit = await missionsService.getAuditByRange({
+        startDate: startDate || null,
+        endDate: endDate || null,
+        range: range || null,
+      });
+      return res.json({ data: audit });
+    }
+
     if (!month || !year) {
-      return res.status(400).json({ error: 'month and year are required query parameters' });
+      return res.status(400).json({ error: 'month and year (or startDate/endDate/range=all) are required query parameters' });
     }
 
     const audit = await missionsService.getMonthAudit(parseInt(month, 10), parseInt(year, 10));
@@ -73,6 +106,16 @@ const updateSlot = async (req, res, next) => {
 
     const updated = await missionsService.updateSlot(parseInt(id, 10), req.body);
     res.json({ data: updated, message: 'Slot updated successfully' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const reorderSlots = async (req, res, next) => {
+  try {
+    const { updates } = req.body;
+    const updated = await missionsService.reorderSlots(updates);
+    res.json({ data: updated, message: 'Slots reordered successfully' });
   } catch (err) {
     next(err);
   }
@@ -192,6 +235,7 @@ module.exports = {
   getMonthAudit,
   getSlotById,
   updateSlot,
+  reorderSlots,
   createSlot,
   deleteSlot,
   getMissedSlots,

@@ -4,7 +4,7 @@ import { useUrlFilters } from '../../../shared/hooks/useUrlFilters';
 import {
   BarChart2, Package, Calendar, ExternalLink, ArrowLeft, Tag, Search,
   RefreshCw, ChevronDown, Filter, Eye, Heart, MessageCircle, Share2, Trophy, Download, X,
-  Layers, Image, Video, Radio, Globe, RotateCcw, Target, Plus, Edit3, ChevronLeft, ChevronRight, Check, AlertTriangle
+  Image, Video, Radio, RotateCcw, Target, Plus, Edit3, ChevronLeft, ChevronRight, Check, AlertTriangle
 } from 'lucide-react';
 import {
   Select,
@@ -34,7 +34,17 @@ import { BrandInsightsChart } from '../components/BrandInsightsChart';
 import { syncPosts, refreshPostById } from '../../postTracker/api/postTrackerApi';
 import { ExportModal } from '../components/ExportModal';
 import { useSortableTable } from '../../../shared/hooks/useSortableTable';
-import { isPostInDateRange, DATE_PRESETS } from '../../../shared/components/ui/DateRangeFilter';
+import { isPostInDateRange, resolveFilterDateRange } from '../../../shared/components/ui/DateRangeFilter';
+import {
+  PLATFORM_FILTER_OPTIONS,
+  FORMAT_FILTER_OPTIONS,
+  matchesPlatformFilter,
+  matchesFormatFilter,
+  matchesSlotFormat,
+  buildPageFilterOptions,
+  buildBrandFilterSearchParams,
+  formatFilterPeriodLabel,
+} from '../../../shared/utils/brandFilterOptions';
 import { getFacebookPostUrl } from '../../../shared/utils/facebookUrl';
 import * as missionApi from '../../missions/api/missionApi';
 import { SlotDatePopover } from '../../missions/components/SlotDatePopover';
@@ -95,13 +105,27 @@ export const BrandDetailPage = () => {
   const [showExportModal, setShowExportModal] = useState(false);
 
   // ==================== MISSION / DELIVERABLES STATE ====================
-  const [missionMonth, setMissionMonth] = useState(() => new Date().getMonth() + 1);
-  const [missionYear, setMissionYear] = useState(() => new Date().getFullYear());
-  // TanStack Query: High-speed cached monthly mission & deliverable slots
+  // Normalize active date filter into canonical [startDate, endDate] bounds (or all-time)
+  const resolvedDateRange = useMemo(
+    () => resolveFilterDateRange(timeFilter, customStart, customEnd),
+    [timeFilter, customStart, customEnd]
+  );
+  const { modalMonth: missionMonth, modalYear: missionYear } = resolvedDateRange;
+
+  const missionFilterParams = useMemo(() => {
+    if (resolvedDateRange.isAllTime || timeFilter === 'all') {
+      return { range: 'all' };
+    }
+    return {
+      startDate: resolvedDateRange.startDate,
+      endDate: resolvedDateRange.endDate,
+    };
+  }, [resolvedDateRange.isAllTime, resolvedDateRange.startDate, resolvedDateRange.endDate, timeFilter]);
+
+  // TanStack Query: High-speed cached mission & deliverable slots matching [startDate, endDate] or all time
   const { data: brandMission = null, isLoading: missionLoading } = useBrandMission(
     id !== 'combined' ? id : null,
-    missionMonth,
-    missionYear
+    missionFilterParams
   );
 
   // Modals for slot & blueprint control
@@ -109,87 +133,17 @@ export const BrandDetailPage = () => {
   const [activeAddSlotModal, setActiveAddSlotModal] = useState({ isOpen: false });
   const [activeBlueprintModal, setActiveBlueprintModal] = useState({ isOpen: false });
 
-  // Smart sync: when timeFilter or customStart changes, align missionMonth and missionYear
-  useEffect(() => {
-    const now = new Date();
-    if (timeFilter === 'this_month' || timeFilter === 'today' || timeFilter === 'yesterday' || timeFilter === 'this_week') {
-      setMissionMonth(now.getMonth() + 1);
-      setMissionYear(now.getFullYear());
-    } else if (timeFilter === 'last_month') {
-      const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      setMissionMonth(prevDate.getMonth() + 1);
-      setMissionYear(prevDate.getFullYear());
-    } else if (timeFilter === 'custom' && customStart) {
-      const parts = customStart.split('-');
-      if (parts.length >= 2) {
-        const y = parseInt(parts[0], 10);
-        const m = parseInt(parts[1], 10);
-        if (!isNaN(y) && !isNaN(m)) {
-          setMissionMonth(m);
-          setMissionYear(y);
-        }
-      }
-    }
-  }, [timeFilter, customStart]);
+  const missionPeriod = useMemo(
+    () => formatFilterPeriodLabel(timeFilter, resolvedDateRange),
+    [timeFilter, resolvedDateRange]
+  );
 
-  const missionMonthLabel = useMemo(() => {
-    const d = new Date(missionYear, missionMonth - 1, 1);
-    return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-  }, [missionMonth, missionYear]);
-
-  // Smart Filtered Slots: follows timeFilter, customRange, and formatFilter
+  // Filter deliverables in the resolved date range by active format filter
   const filteredSlots = useMemo(() => {
     if (!brandMission || !brandMission.slots) return [];
-    let slots = [...brandMission.slots];
-
-    // 1. Format Filter
-    if (formatFilter !== 'all') {
-      slots = slots.filter((slot) => {
-        const ct = (slot.content_type || '').toLowerCase();
-        if (formatFilter === 'photo') return ct === 'poster' || ct === 'photo';
-        if (formatFilter === 'video') return ct === 'video' || ct === 'reel';
-        if (formatFilter === 'live') return ct === 'live';
-        return true;
-      });
-    }
-
-    // 2. Date Range Filter
-    if (timeFilter === 'this_month' || timeFilter === 'last_month') {
-      return slots;
-    }
-
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const toYMD = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-
-    if (timeFilter === 'today') {
-      const todayStr = toYMD(now);
-      slots = slots.filter((s) => s.planned_date_str === todayStr);
-    } else if (timeFilter === 'yesterday') {
-      const yest = new Date(now);
-      yest.setDate(yest.getDate() - 1);
-      const yestStr = toYMD(yest);
-      slots = slots.filter((s) => s.planned_date_str === yestStr);
-    } else if (timeFilter === 'this_week') {
-      const day = now.getDay();
-      const diffToMonday = day === 0 ? -6 : 1 - day;
-      const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMonday);
-      const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
-      const startStr = toYMD(monday);
-      const endStr = toYMD(sunday);
-      slots = slots.filter((s) => s.planned_date_str >= startStr && s.planned_date_str <= endStr);
-    } else if (timeFilter === 'custom') {
-      if (customRange.start && customRange.end) {
-        slots = slots.filter((s) => s.planned_date_str >= customRange.start && s.planned_date_str <= customRange.end);
-      } else if (customRange.start) {
-        slots = slots.filter((s) => s.planned_date_str >= customRange.start);
-      } else if (customRange.end) {
-        slots = slots.filter((s) => s.planned_date_str <= customRange.end);
-      }
-    }
-
-    return slots;
-  }, [brandMission, formatFilter, timeFilter, customRange]);
+    if (formatFilter === 'all') return [...brandMission.slots];
+    return brandMission.slots.filter((slot) => matchesSlotFormat(slot, formatFilter));
+  }, [brandMission, formatFilter]);
 
   const handleSaveSlot = async (slotData) => {
     await missionApi.updateSlot(slotData.id, {
@@ -259,54 +213,32 @@ export const BrandDetailPage = () => {
   };
 
   const handleCustomRangeChange = (range) => {
-    setFilters({ start: range.start || '', end: range.end || '' });
+    const hasBounds = Boolean(range?.start || range?.end);
+    setFilters({
+      ...(hasBounds ? { range: 'custom' } : {}),
+      start: range?.start || '',
+      end: range?.end || '',
+    });
   };
 
   const handleBackToBrands = () => {
     if (location.state?.from) {
       return navigate(location.state.from);
     }
-    const params = new URLSearchParams();
-    if (timeFilter !== 'this_month') {
-      params.set('range', timeFilter);
-      if (timeFilter === 'custom') {
-        if (customStart) params.set('start', customStart);
-        if (customEnd) params.set('end', customEnd);
-      }
-    }
+    const params = buildBrandFilterSearchParams({
+      timeFilter,
+      customRange,
+      platformFilter,
+      pageFilter,
+      formatFilter,
+    });
     const q = params.toString() ? `?${params.toString()}` : '';
     navigate(`/stats/brands${q}`);
   };
 
   // ==================== FILTER OPTIONS (FOR GLOBAL SELECTS) ====================
-  const platformOptions = useMemo(() => [
-    { value: 'all', label: 'All Platforms', icon: <Globe size={14} /> },
-    {
-      value: 'facebook',
-      label: 'Facebook',
-      icon: (
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="#1877f2">
-          <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
-        </svg>
-      ),
-    },
-    {
-      value: 'tiktok',
-      label: 'TikTok',
-      icon: (
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-          <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.298-.002.595.042.88.13V9.4a6.33 6.33 0 0 0-1-.08A6.34 6.34 0 0 0 3 15.66a6.34 6.34 0 0 0 10.82 4.46v-7.05a8.28 8.28 0 0 0 5.77 2.29V11.9a4.84 4.84 0 0 1-3-1.07 4.82 4.82 0 0 1-1.39-2.14h4.39v-2z" />
-        </svg>
-      ),
-    },
-  ], []);
-
-  const formatOptions = useMemo(() => [
-    { value: 'all', label: 'All Formats', icon: <Layers size={14} /> },
-    { value: 'photo', label: 'Photo', icon: <Image size={14} /> },
-    { value: 'video', label: 'Video', icon: <Video size={14} /> },
-    { value: 'live', label: 'Live Stream', icon: <Radio size={14} /> },
-  ], []);
+  const platformOptions = PLATFORM_FILTER_OPTIONS;
+  const formatOptions = FORMAT_FILTER_OPTIONS;
 
   // Dynamically derive available pages from brand posts
   const availablePages = useMemo(() => {
@@ -330,23 +262,7 @@ export const BrandDetailPage = () => {
     return pages;
   }, [detail, platformFilter]);
 
-  const pageOptions = useMemo(() => [
-    { value: 'all', label: 'All Pages' },
-    ...availablePages.map((p) => ({
-      value: p.id,
-      label: p.name,
-      icon:
-        p.platform === 'tiktok' ? (
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.298-.002.595.042.88.13V9.4a6.33 6.33 0 0 0-1-.08A6.34 6.34 0 0 0 3 15.66a6.34 6.34 0 0 0 10.82 4.46v-7.05a8.28 8.28 0 0 0 5.77 2.29V11.9a4.84 4.84 0 0 1-3-1.07 4.82 4.82 0 0 1-1.39-2.14h4.39v-2z" />
-          </svg>
-        ) : (
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="#1877f2">
-            <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
-          </svg>
-        ),
-    })),
-  ], [availablePages]);
+  const pageOptions = useMemo(() => buildPageFilterOptions(availablePages), [availablePages]);
 
   // Dynamically derive products from brand details
   const availableProducts = useMemo(() => {
@@ -395,8 +311,8 @@ export const BrandDetailPage = () => {
         Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Phnom_Penh';
       const filterParams = {
         range: timeFilter,
-        startDate: customRange.start || undefined,
-        endDate: customRange.end || undefined,
+        startDate: timeFilter === 'custom' ? (resolvedDateRange.startDate || undefined) : (customRange.start || undefined),
+        endDate: timeFilter === 'custom' ? (resolvedDateRange.endDate || undefined) : (customRange.end || undefined),
         timezone: tz,
       };
       const idsParam = searchParams.get('ids');
@@ -436,8 +352,8 @@ export const BrandDetailPage = () => {
         Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Phnom_Penh';
       const filterParams = {
         range: timeFilter,
-        startDate: customRange.start || undefined,
-        endDate: customRange.end || undefined,
+        startDate: timeFilter === 'custom' ? (resolvedDateRange.startDate || undefined) : (customRange.start || undefined),
+        endDate: timeFilter === 'custom' ? (resolvedDateRange.endDate || undefined) : (customRange.end || undefined),
         timezone: tz,
       };
       const idsParam = searchParams.get('ids');
@@ -477,8 +393,8 @@ export const BrandDetailPage = () => {
               ? id
               : undefined,
         range: timeFilter,
-        startDate: customRange?.start || undefined,
-        endDate: customRange?.end || undefined,
+        startDate: timeFilter === 'custom' ? (resolvedDateRange.startDate || undefined) : (customRange?.start || undefined),
+        endDate: timeFilter === 'custom' ? (resolvedDateRange.endDate || undefined) : (customRange?.end || undefined),
         platform: platformFilter !== 'all' ? platformFilter : undefined,
         pageId: pageFilter !== 'all' ? pageFilter : undefined,
         productIds: productFilter !== 'all' ? [productFilter] : undefined,
@@ -555,11 +471,7 @@ export const BrandDetailPage = () => {
 
     // 2. Platform filter
     if (platformFilter !== 'all') {
-      posts = posts.filter(
-        (p) =>
-          (p.platform || 'facebook').toLowerCase() ===
-          platformFilter.toLowerCase()
-      );
+      posts = posts.filter((p) => matchesPlatformFilter(p, platformFilter));
     }
 
     // 3. Page filter
@@ -574,17 +486,7 @@ export const BrandDetailPage = () => {
 
     // 5. Format filter
     if (formatFilter !== 'all') {
-      posts = posts.filter((p) => {
-        const m = (p.media_type || 'photo').toLowerCase();
-        if (formatFilter === 'live') return m === 'live' || m.includes('live');
-        if (formatFilter === 'video')
-          return (
-            (m === 'video' || m === 'reel') &&
-            m !== 'live' &&
-            !m.includes('live')
-          );
-        return m === formatFilter.toLowerCase();
-      });
+      posts = posts.filter((p) => matchesFormatFilter(p, formatFilter));
     }
 
     // 6. Search filter
@@ -718,22 +620,27 @@ export const BrandDetailPage = () => {
     }
 
     if (timeFilter === 'custom') {
-      const startStr = customRange.start ? formatDateKhmer(customRange.start) : '';
-      const endStr = customRange.end ? formatDateKhmer(customRange.end) : '';
+      const sVal = resolvedDateRange.startDate || customRange.start;
+      const eVal = resolvedDateRange.endDate || customRange.end;
+      const startStr = sVal ? formatDateKhmer(sVal) : '';
+      const endStr = eVal ? formatDateKhmer(eVal) : '';
       if (startStr && endStr) {
+        if (sVal === eVal) {
+          return { label: startStr, start: startStr, end: endStr };
+        }
         return { label: `${startStr} រហូតដល់ ${endStr}`, start: startStr, end: endStr };
       }
       if (startStr) {
-        return { label: `ចាប់ពី ${startStr}`, start: startStr, end: '' };
+        return { label: startStr, start: startStr, end: startStr };
       }
       if (endStr) {
-        return { label: `រហូតដល់ ${endStr}`, start: '', end: endStr };
+        return { label: endStr, start: endStr, end: endStr };
       }
       return { label: 'ចន្លោះកាលបរិច្ឆេទកំណត់', start: '', end: '' };
     }
 
     return { label: 'គ្រប់ពេលវេលា', start: 'គ្រប់ពេលវេលា', end: 'គ្រប់ពេលវេលា' };
-  }, [timeFilter, customRange]);
+  }, [timeFilter, customRange, resolvedDateRange]);
 
   const exportPageName = useMemo(() => {
     if (pageFilter !== 'all') {
@@ -1115,12 +1022,12 @@ export const BrandDetailPage = () => {
                           Campaign Mission
                         </h4>
                         <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '500' }}>
-                          Monthly Contract • {missionMonthLabel}
+                          {missionPeriod.fullLabel}
                         </div>
                       </div>
                     </div>
 
-                    {/* Monthly Health Status Badge */}
+                    {/* Health Status Badge */}
                     {brandMission && (brandMission.total_slots > 0 || (brandMission.slots && brandMission.slots.length > 0)) && (
                       <span
                         style={{
@@ -1164,7 +1071,7 @@ export const BrandDetailPage = () => {
 
                   {missionLoading ? (
                     <BrandMissionPanelSkeleton />
-                  ) : brandMission && (brandMission.total_slots > 0 || (brandMission.slots && brandMission.slots.length > 0)) ? (
+                  ) : brandMission && (brandMission.has_blueprint || brandMission.total_slots > 0 || (brandMission.slots && brandMission.slots.length > 0)) ? (
                     <>
                       {/* Progress Bar & Quota Status */}
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -1253,9 +1160,9 @@ export const BrandDetailPage = () => {
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <span style={{ fontSize: '11.5px', fontWeight: '700', color: '#475569', display: 'flex', alignItems: 'center', gap: '4px' }}>
                             <Calendar size={13} color="#64748b" /> Schedule Timeline
-                            {(timeFilter !== 'this_month' && timeFilter !== 'last_month' || formatFilter !== 'all') && (
+                            {formatFilter !== 'all' && (
                               <span style={{ fontSize: '10.5px', color: '#2563eb', fontWeight: '600', marginLeft: '4px' }}>
-                                • {timeFilter === 'today' ? 'Today' : timeFilter === 'yesterday' ? 'Yesterday' : timeFilter === 'this_week' ? 'This Week' : formatFilter !== 'all' ? (formatFilter === 'photo' ? 'Posters' : formatFilter === 'live' ? 'Live' : 'Videos') : 'Filtered'} ({filteredSlots.length})
+                                • {formatFilter === 'photo' ? 'Posters' : formatFilter === 'live' ? 'Live' : 'Videos'} ({filteredSlots.length})
                               </span>
                             )}
                           </span>
@@ -1281,24 +1188,18 @@ export const BrandDetailPage = () => {
                             }}
                           >
                             <div style={{ fontSize: '12px', fontWeight: '700', color: '#1e293b' }}>
-                              {timeFilter === 'today'
-                                ? 'No deliverables scheduled for Today'
-                                : timeFilter === 'yesterday'
-                                  ? 'No deliverables scheduled for Yesterday'
-                                  : timeFilter === 'this_week'
-                                    ? 'No deliverables scheduled for This Week'
-                                    : formatFilter !== 'all'
-                                      ? `No ${formatFilter === 'photo' ? 'Poster' : formatFilter === 'live' ? 'Live' : 'Video'} deliverables in this period`
-                                      : 'No deliverables match this filter'}
+                              {formatFilter !== 'all'
+                                ? `No ${formatFilter === 'photo' ? 'Poster' : formatFilter === 'live' ? 'Live' : 'Video'} deliverables for ${missionPeriod.shortLabel}`
+                                : `No deliverables scheduled for ${missionPeriod.shortLabel}`}
                             </div>
-                            {brandMission.slots && brandMission.slots.length > 0 && (
+                            {brandMission.slots && brandMission.slots.length > 0 && formatFilter !== 'all' ? (
                               <>
                                 <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                  Monthly contract has <strong>{brandMission.slots.length}</strong> planned deliverable{brandMission.slots.length === 1 ? '' : 's'} total
+                                  This period has <strong>{brandMission.slots.length}</strong> planned deliverable{brandMission.slots.length === 1 ? '' : 's'} total
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => setFilters({ range: 'this_month', start: '', end: '', format: 'all' })}
+                                  onClick={() => setFilter('format', 'all')}
                                   style={{
                                     marginTop: '4px',
                                     fontSize: '11.5px',
@@ -1311,26 +1212,48 @@ export const BrandDetailPage = () => {
                                     cursor: 'pointer',
                                   }}
                                 >
-                                  View All This Month ({brandMission.slots.length})
+                                  View All ({brandMission.slots.length})
                                 </button>
                               </>
-                            )}
+                            ) : timeFilter !== 'this_month' ? (
+                              <button
+                                type="button"
+                                onClick={() => setFilters({ range: 'this_month', start: '', end: '' })}
+                                style={{
+                                  marginTop: '4px',
+                                  fontSize: '11.5px',
+                                  fontWeight: '600',
+                                  color: '#2563eb',
+                                  backgroundColor: '#eff6ff',
+                                  border: '1px solid #bfdbfe',
+                                  padding: '4px 12px',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                View This Month
+                              </button>
+                            ) : null}
                           </div>
                         ) : (
                           <div className="deliverable-slots-scroll-list">
                             {filteredSlots.map((slot) => {
                               const style = getDeliverableChipStyle(slot.content_type);
-                              const isDone = slot.computed_status === 'completed';
+                              const isDone = slot.computed_status === 'completed' || slot.computed_status === 'compensated';
                               const isMissed = slot.computed_status === 'missed';
 
                               const dateObj = slot.planned_date_str
                                 ? new Date(slot.planned_date_str + 'T00:00:00')
                                 : null;
+                              const includeYear =
+                                timeFilter === 'all' ||
+                                (dateObj && dateObj.getFullYear() !== new Date().getFullYear());
                               const formattedDate =
                                 dateObj && !isNaN(dateObj.getTime())
                                   ? dateObj.toLocaleDateString('en-US', {
                                     month: 'short',
                                     day: 'numeric',
+                                    ...(includeYear ? { year: 'numeric' } : {}),
                                   })
                                   : slot.planned_date_str || 'No date';
 
@@ -1435,7 +1358,7 @@ export const BrandDetailPage = () => {
                     >
                       <div>
                         <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#1e293b' }}>
-                          No Blueprint for {missionMonthLabel}
+                          No Blueprint for {missionPeriod.shortLabel}
                         </div>
                         <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
                           Set contract quotas for posters, videos, and live streams.

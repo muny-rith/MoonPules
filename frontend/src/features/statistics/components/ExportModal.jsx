@@ -7,7 +7,9 @@ import {
 import './ExportModal.css';
 import logo from "../../../assets/logo.png";
 import { getFacebookPostUrl } from '../../../shared/utils/facebookUrl';
-import { Button } from '../../../shared/components/ui';
+import { formatDateKhmer, exportElementsToPdf } from '../../../shared/utils/pdfExport';
+import { usePreviewScale } from '../../../shared/hooks/usePreviewScale';
+import { Button, ScaledPreviewPage } from '../../../shared/components/ui';
 
 // Optional configurable columns
 const OPTIONAL_COLUMNS_CONFIG = [
@@ -50,14 +52,6 @@ const OPTIONAL_COLUMNS_CONFIG = [
 ];
 
 const SUMMARY_COLUMN_WIDTHS = ['28%', '12%', '12%', '12%', '12%', '12%', '12%'];
-
-const KHMER_MONTHS = ['មករា', 'កុម្ភៈ', 'មីនា', 'មេសា', 'ឧសភា', 'មិថុនា', 'កក្កដា', 'សីហា', 'កញ្ញា', 'តុលា', 'វិច្ឆិកា', 'ធ្នូ'];
-const formatDateKhmer = (dateString) => {
-    if (!dateString) return '';
-    const d = new Date(dateString);
-    if (isNaN(d.getTime())) return '';
-    return `${d.getDate()} ${KHMER_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
-};
 
 const KHMER_MONTH_TO_SHORT = {
     'មករា': 'Jan',
@@ -232,119 +226,18 @@ const prepareGroupData = (groupPosts, activeColumns) => {
     };
 };
 
-const ScaledPreviewPage = ({ children, scale, baseWidth = 840 }) => {
-    const pageRef = useRef(null);
-    const [pageHeight, setPageHeight] = useState(0);
+export const ExportModal = ({ isOpen, onClose, posts, brandName, pageName, dateRangeText, startMonth, endMonth, clientLogo, clientLogos }) => {
+    const [selectedFormat, setSelectedFormat] = useState('pdf');
+    const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
 
     useEffect(() => {
-        const el = pageRef.current;
-        if (!el) return;
-
-        const updateHeight = () => {
-            if (el) {
-                setPageHeight(el.offsetHeight);
-            }
-        };
-
-        updateHeight();
-
-        let ro;
-        if (window.ResizeObserver) {
-            ro = new ResizeObserver(updateHeight);
-            ro.observe(el);
+        if (isOpen) {
+            setSelectedFormat('pdf');
         }
-
-        const imgs = el.querySelectorAll('img');
-        imgs.forEach((img) => {
-            if (!img.complete) {
-                img.addEventListener('load', updateHeight, { once: true });
-            }
-        });
-
-        return () => {
-            if (ro) ro.disconnect();
-        };
-    }, [children, scale]);
-
-    if (scale >= 0.99) {
-        return children;
-    }
-
-    const estimatedHeight = pageHeight > 0 ? pageHeight : Math.round(baseWidth * 1.414);
-    const scaledHeight = Math.round(estimatedHeight * scale);
-    const scaledWidth = Math.round(baseWidth * scale);
-
-    return (
-        <div
-            style={{
-                width: `${scaledWidth}px`,
-                height: `${scaledHeight}px`,
-                position: 'relative',
-                overflow: 'hidden',
-                flexShrink: 0,
-                alignSelf: 'center',
-                boxShadow: '0 4px 12px rgba(0, 0, 0, 0.08)',
-                borderRadius: '4px',
-                backgroundColor: '#ffffff'
-            }}
-        >
-            <div
-                ref={pageRef}
-                style={{
-                    width: `${baseWidth}px`,
-                    transform: `scale(${scale})`,
-                    transformOrigin: 'top left',
-                    boxSizing: 'border-box'
-                }}
-            >
-                {children}
-            </div>
-        </div>
-    );
-};
-
-export const ExportModal = ({ isOpen, onClose, posts, brandName, pageName, dateRangeText, startMonth, endMonth, clientLogo, clientLogos }) => {
-    const [selectedFormat, setSelectedFormat] = useState('csv');
-    const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
+    }, [isOpen]);
     const pdfContainerRef = useRef(null);
     const previewWrapperRef = useRef(null);
-    const [previewScale, setPreviewScale] = useState(1);
-
-    useEffect(() => {
-        if (!isOpen) return;
-
-        const el = previewWrapperRef.current;
-        if (!el) return;
-
-        const updateScale = () => {
-            const availableWidth = el.clientWidth - 16;
-            const baseWidth = 840;
-            if (availableWidth > 0 && availableWidth < baseWidth) {
-                const s = Number((availableWidth / baseWidth).toFixed(3));
-                setPreviewScale(Math.max(0.25, Math.min(1, s)));
-            } else {
-                setPreviewScale(1);
-            }
-        };
-
-        updateScale();
-        const animId = requestAnimationFrame(updateScale);
-
-        let ro;
-        if (window.ResizeObserver) {
-            ro = new ResizeObserver(updateScale);
-            ro.observe(el);
-        }
-
-        const handleResize = () => updateScale();
-        window.addEventListener('resize', handleResize);
-
-        return () => {
-            cancelAnimationFrame(animId);
-            if (ro) ro.disconnect();
-            window.removeEventListener('resize', handleResize);
-        };
-    }, [isOpen]);
+    const previewScale = usePreviewScale(isOpen, previewWrapperRef, 840);
 
     // Multi-brand detection (2 or more brands)
     const isMultiBrand = useMemo(() => {
@@ -678,72 +571,11 @@ export const ExportModal = ({ isOpen, onClose, posts, brandName, pageName, dateR
                 return;
             }
 
-            const [{ default: jsPDF }, { default: html2canvas }] = await Promise.all([
-                import('jspdf'),
-                import('html2canvas'),
-            ]);
-
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pageWidth = pdf.internal.pageSize.getWidth();
-            const pageHeight = pdf.internal.pageSize.getHeight();
-
-            for (let i = 0; i < pageContainers.length; i++) {
-                const el = pageContainers[i];
-                const canvas = await html2canvas(el, {
-                    scale: 2,
-                    useCORS: true,
-                    backgroundColor: '#ffffff',
-                    logging: false,
-                    scrollX: 0,
-                    scrollY: 0,
-                    imageTimeout: 15000,
-                });
-
-                const imgData = canvas.toDataURL('image/png');
-                if (i > 0) {
-                    pdf.addPage();
-                }
-
-                pdf.addImage(imgData, 'PNG', 0, 0, pageWidth, pageHeight, undefined, 'FAST');
-
-                // Map clickable links directly into interactive PDF link annotations
-                const elRect = el.getBoundingClientRect();
-                const linkElements = el.querySelectorAll('[data-pdf-link]');
-                linkElements.forEach((linkEl) => {
-                    const targetUrl = linkEl.getAttribute('data-pdf-link');
-                    if (!targetUrl || targetUrl === '#' || !targetUrl.startsWith('http')) return;
-
-                    let rect = linkEl.getBoundingClientRect();
-                    if (!rect || rect.width <= 0) {
-                        const parentTd = linkEl.closest('td');
-                        if (parentTd) rect = parentTd.getBoundingClientRect();
-                    }
-
-                    if (rect && elRect.width > 0 && elRect.height > 0) {
-                        const relX = rect.left - elRect.left;
-                        const relY = rect.top - elRect.top;
-                        const relW = rect.width;
-                        const relH = rect.height;
-
-                        const mmX = (relX / elRect.width) * pageWidth;
-                        const mmY = (relY / elRect.height) * pageHeight;
-                        const mmW = (relW / elRect.width) * pageWidth;
-                        const mmH = (relH / elRect.height) * pageHeight;
-
-                        // Add tap padding (1.5mm horizontal, 1mm vertical) for easy clicking/tapping
-                        const padX = 1.5;
-                        const padY = 1.0;
-                        const tapX = Math.max(0, mmX - padX);
-                        const tapY = Math.max(0, mmY - padY);
-                        const tapW = mmW + (padX * 2);
-                        const tapH = mmH + (padY * 2);
-
-                        pdf.link(tapX, tapY, tapW, tapH, { url: targetUrl });
-                    }
-                });
-            }
-
-            pdf.save(`${fileBaseName}.pdf`);
+            await exportElementsToPdf({
+                elements: pageContainers,
+                filename: `${fileBaseName}.pdf`,
+                orientation: 'p',
+            });
         } catch (error) {
             console.error('Error generating PDF:', error);
             alert('Failed to generate PDF. Please try again.');
@@ -778,9 +610,9 @@ export const ExportModal = ({ isOpen, onClose, posts, brandName, pageName, dateR
     };
 
     const formatOptions = [
-        { value: 'csv', label: 'CSV', icon: FileText, desc: 'Plain spreadsheet data, opens anywhere' },
-        { value: 'excel', label: 'Excel', icon: FileSpreadsheet, desc: 'Formatted .xlsx workbook with clickable links' },
         { value: 'pdf', label: 'PDF', icon: FileType, desc: 'Printable executive report with styled links' },
+        { value: 'excel', label: 'Excel', icon: FileSpreadsheet, desc: 'Formatted .xlsx workbook with clickable links' },
+        { value: 'csv', label: 'CSV', icon: FileText, desc: 'Plain spreadsheet data, opens anywhere' },
     ];
 
     const totalPostsCount = posts?.length || 0;

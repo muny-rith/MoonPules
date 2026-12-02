@@ -1,12 +1,19 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Plus, Trash2, Sparkles, AlertCircle } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useBrands } from '../../../shared/hooks/queries';
+import { useBrands, useCalendarSlots } from '../../../shared/hooks/queries';
 import { useToast } from '../../../shared/context/ToastContext';
 import { queryKeys } from '../../../shared/utils/queryKeys';
 import { invalidateMissionCaches } from '../../../shared/utils/cacheSync';
+import {
+  isLiveContentType,
+  normalizeLiveTimeWindow,
+  pickNextLiveTimeForDay,
+  sortDaySlots,
+} from '../../../shared/utils/liveTimeWindows';
 import * as missionApi from '../api/missionApi';
 import { Modal, ModalHeader, ModalBody, ModalFooter, Button, Select, Input, DatePicker } from '../../../shared/components/ui';
+import { LiveTimeInput } from './LiveTimeInput';
 
 // Default standard contract: 4 Posters and 2 Live Streams (6 slots total)
 const getDefaultSlotsForMonth = (m, y) => {
@@ -15,12 +22,12 @@ const getDefaultSlotsForMonth = (m, y) => {
   const clampDay = (d) => String(Math.min(d, lastDayOfMonth)).padStart(2, '0');
 
   return [
-    { planned_date: `${y}-${padM}-${clampDay(4)}`, content_type: 'photo', time_window: '', notes: 'Week 1 Hero Poster' },
-    { planned_date: `${y}-${padM}-${clampDay(9)}`, content_type: 'live', time_window: '01:00PM - 05:00PM', notes: 'Friday Afternoon Live Stream' },
-    { planned_date: `${y}-${padM}-${clampDay(12)}`, content_type: 'photo', time_window: '', notes: 'Week 2 Feature Poster' },
-    { planned_date: `${y}-${padM}-${clampDay(21)}`, content_type: 'photo', time_window: '', notes: 'Week 3 Product Showcase Poster' },
-    { planned_date: `${y}-${padM}-${clampDay(23)}`, content_type: 'live', time_window: '01:00PM - 05:00PM', notes: 'Payday Special Live Stream' },
-    { planned_date: `${y}-${padM}-${clampDay(27)}`, content_type: 'photo', time_window: '', notes: 'Month-End Closing Poster' },
+    { planned_date: `${y}-${padM}-${clampDay(4)}`, content_type: 'photo', time_window: '', notes: '' },
+    { planned_date: `${y}-${padM}-${clampDay(9)}`, content_type: 'live', time_window: 'LM: 10-12', notes: '' },
+    { planned_date: `${y}-${padM}-${clampDay(12)}`, content_type: 'photo', time_window: '', notes: '' },
+    { planned_date: `${y}-${padM}-${clampDay(21)}`, content_type: 'photo', time_window: '', notes: '' },
+    { planned_date: `${y}-${padM}-${clampDay(23)}`, content_type: 'live', time_window: 'LA1: 12-14', notes: '' },
+    { planned_date: `${y}-${padM}-${clampDay(27)}`, content_type: 'photo', time_window: '', notes: '' },
   ];
 };
 
@@ -38,6 +45,7 @@ export const SetMissionModal = ({
   const [selectedBrandId, setSelectedBrandId] = useState(initialBrandId || '');
   const [month, setMonth] = useState(initialMonth);
   const [year, setYear] = useState(initialYear);
+  const { data: allMonthSlots = [] } = useCalendarSlots('all', month, year);
   const [notes, setNotes] = useState('');
   const [slots, setSlots] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -99,11 +107,13 @@ export const SetMissionModal = ({
   ], []);
 
   const contentTypeOptions = useMemo(() => [
-    { value: 'photo', label: '🖼️ Poster (Photo)' },
-    { value: 'live', label: '🎥 Live Stream' },
-    { value: 'video', label: '🎬 Short Video / Reel' },
-    { value: 'status', label: '📝 Status / Text' },
+    { value: 'photo', label: '🖼️ Poster' },
+    { value: 'live', label: '🎥 Live' },
+    { value: 'video', label: '🎬 Video' },
+    { value: 'status', label: '📝 Status' },
   ], []);
+
+  const slotGridColumns = 'minmax(0, 1.20fr) minmax(0, 0.95fr) minmax(0, 1.30fr) minmax(0, 1.45fr) 38px';
 
   const monthNames = useMemo(() => [
     'January', 'February', 'March', 'April', 'May', 'June',
@@ -135,8 +145,10 @@ export const SetMissionModal = ({
                 id: s.id,
                 planned_date: s.planned_date_str || (s.planned_date ? s.planned_date.split('T')[0] : ''),
                 content_type: s.content_type || 'photo',
-                time_window: s.time_window || '',
+                time_window: normalizeLiveTimeWindow(s.time_window, s.content_type || 'photo'),
                 notes: s.notes || '',
+                linked_post_id: s.linked_post_id || null,
+                slot_status: s.slot_status || 'planned',
               }))
             );
           } else {
@@ -160,6 +172,19 @@ export const SetMissionModal = ({
   const currentBrand = brands.find((b) => String(b.brand_id || b.id) === String(selectedBrandId));
   const currentBrandName = currentBrand ? (currentBrand.brand_name || currentBrand.name) : 'Brand';
 
+  const getDayLivePool = (dateStr, excludeIndex = null) => {
+    const otherBrandLives = (allMonthSlots || []).filter(
+      (s) =>
+        String(s.brand_id) !== String(selectedBrandId) &&
+        (s.planned_date_str || '') === dateStr &&
+        isLiveContentType(s.content_type)
+    );
+    const currentDraftLives = slots.filter(
+      (s, idx) => idx !== excludeIndex && s.planned_date === dateStr && isLiveContentType(s.content_type)
+    );
+    return [...otherBrandLives, ...currentDraftLives];
+  };
+
   // Add slot
   const handleAddSlot = () => {
     setSlots([
@@ -181,7 +206,25 @@ export const SetMissionModal = ({
 
   const handleUpdateSlot = (index, field, val) => {
     const updated = [...slots];
-    updated[index] = { ...updated[index], [field]: val };
+    const current = { ...updated[index], [field]: val };
+
+    if (field === 'content_type') {
+      if (isLiveContentType(val)) {
+        const existingNormalized = normalizeLiveTimeWindow(current.time_window, 'live');
+        current.time_window = existingNormalized || pickNextLiveTimeForDay(getDayLivePool(current.planned_date, index));
+      } else {
+        current.time_window = '';
+      }
+    } else if (field === 'planned_date' && isLiveContentType(current.content_type)) {
+      const existingNormalized = normalizeLiveTimeWindow(current.time_window, 'live');
+      if (!existingNormalized) {
+        current.time_window = pickNextLiveTimeForDay(getDayLivePool(val, index));
+      }
+    } else if (field === 'time_window') {
+      current.time_window = isLiveContentType(current.content_type) ? val : '';
+    }
+
+    updated[index] = current;
     setSlots(updated);
   };
 
@@ -200,8 +243,15 @@ export const SetMissionModal = ({
       setSaving(true);
       setError(null);
 
-      // Sort slots chronologically by planned date
-      const sortedSlots = [...slots].sort((a, b) => (a.planned_date > b.planned_date ? 1 : -1));
+      // Normalize time windows and sort by planned_date ascending, then Live (LM -> LA1 -> LA2) before Photo/Video
+      const normalized = slots.map((s) => ({
+        ...s,
+        time_window: normalizeLiveTimeWindow(s.time_window, s.content_type),
+      }));
+      const datesInOrder = [...new Set(normalized.map((s) => s.planned_date))].sort();
+      const sortedSlots = datesInOrder.flatMap((d) =>
+        sortDaySlots(normalized.filter((s) => s.planned_date === d))
+      );
 
       const payload = {
         brand_id: parseInt(selectedBrandId, 10),
@@ -372,7 +422,7 @@ export const SetMissionModal = ({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '1.25fr 1.35fr 1.15fr 1.35fr 38px',
+                    gridTemplateColumns: slotGridColumns,
                     gap: '8px',
                     padding: '0 10px 2px 10px',
                     fontSize: '11px',
@@ -403,7 +453,7 @@ export const SetMissionModal = ({
                       }}
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: '1.25fr 1.35fr 1.15fr 1.35fr 38px',
+                        gridTemplateColumns: slotGridColumns,
                         gap: '8px',
                         alignItems: 'center',
                         padding: '8px 10px',
@@ -415,7 +465,7 @@ export const SetMissionModal = ({
                       }}
                     >
                       {/* Date using Global Custom DatePicker */}
-                      <div>
+                      <div style={{ minWidth: 0 }}>
                         <DatePicker
                           value={slot.planned_date}
                           min={minDate}
@@ -430,7 +480,7 @@ export const SetMissionModal = ({
                       </div>
 
                       {/* Content Type using Global Select */}
-                      <div>
+                      <div style={{ minWidth: 0 }}>
                         <Select
                           value={slot.content_type}
                           options={contentTypeOptions}
@@ -443,20 +493,33 @@ export const SetMissionModal = ({
                         />
                       </div>
 
-                      {/* Time Window using Global Input */}
-                      <div>
-                        <Input
-                          type="text"
-                          placeholder={slot.content_type === 'live' ? '01:00PM - 05:00PM' : 'Time (optional)'}
-                          value={slot.time_window || ''}
-                          onChange={(e) => handleUpdateSlot(index, 'time_window', e.target.value)}
-                          className="m-0"
-                          style={{ height: '38px' }}
-                        />
+                      {/* Time Window: editable custom time or 3 standard presets; disabled for Photo/Video */}
+                      <div style={{ minWidth: 0 }}>
+                        {isLiveContentType(slot.content_type) ? (
+                          <LiveTimeInput
+                            value={slot.time_window || ''}
+                            onOpenChange={(open) => setActiveSlotIndex(open ? index : null)}
+                            onChange={(val) => handleUpdateSlot(index, 'time_window', val)}
+                          />
+                        ) : (
+                          <Input
+                            type="text"
+                            placeholder="No fixed time"
+                            value=""
+                            disabled
+                            className="m-0"
+                            style={{
+                              height: '38px',
+                              backgroundColor: '#f8fafc',
+                              color: '#94a3b8',
+                              cursor: 'not-allowed',
+                            }}
+                          />
+                        )}
                       </div>
 
                       {/* Notes using Global Input */}
-                      <div>
+                      <div style={{ minWidth: 0 }}>
                         <Input
                           type="text"
                           placeholder="Note (e.g. Hero product)"

@@ -1,4 +1,17 @@
 const db = require('../../config/db');
+const { normalizeSlotTimeWindow, parseYmdParts } = require('./liveTimeWindows');
+
+const SLOT_ORDER_SQL = `
+  s.planned_date ASC,
+  CASE WHEN LOWER(s.content_type) = 'live' THEN 0 ELSE 1 END ASC,
+  CASE
+    WHEN UPPER(COALESCE(s.time_window, '')) LIKE 'LM%' THEN 1
+    WHEN UPPER(COALESCE(s.time_window, '')) LIKE 'LA1%' THEN 2
+    WHEN UPPER(COALESCE(s.time_window, '')) LIKE 'LA2%' THEN 3
+    ELSE 99
+  END ASC,
+  s.id ASC
+`;
 
 /**
  * Get mission by brand, month, year
@@ -63,12 +76,85 @@ const upsertMission = async ({
 const getSlotsByMissionId = async (missionId) => {
   const result = await db.query(
     `SELECT s.*, 
-            p.fb_post_id, p.status as post_status, p.published_time, p.scheduled_time, p.message as post_message
+            p.fb_post_id, p.status as post_status, p.published_time, p.scheduled_time, p.message as post_message,
+            p.media_url, p.thumbnail_url, p.page_id, p.media_type
      FROM tb_brand_mission_slot s
      LEFT JOIN tb_post_tracker p ON p.id = s.linked_post_id
      WHERE s.mission_id = $1
-     ORDER BY s.planned_date ASC, s.id ASC`,
+     ORDER BY ${SLOT_ORDER_SQL}`,
     [missionId]
+  );
+  return result.rows;
+};
+
+/**
+ * Get missions overlapping a [startDate, endDate] range (or all missions when null)
+ */
+const getMissionsForDateRange = async (brandId = 'all', startDate = null, endDate = null) => {
+  const conditions = [];
+  const params = [];
+
+  if (brandId && brandId !== 'all') {
+    params.push(brandId);
+    conditions.push(`brand_id = $${params.length}`);
+  }
+
+  const startParts = parseYmdParts(startDate);
+  const endParts = parseYmdParts(endDate);
+  if (startParts && endParts) {
+    const startYm = startParts.year * 12 + startParts.month;
+    const endYm = endParts.year * 12 + endParts.month;
+    const minYm = Math.min(startYm, endYm);
+    const maxYm = Math.max(startYm, endYm);
+    params.push(minYm, maxYm);
+    conditions.push(`(year * 12 + month) BETWEEN $${params.length - 1} AND $${params.length}`);
+  } else if (startParts) {
+    params.push(startParts.year * 12 + startParts.month);
+    conditions.push(`(year * 12 + month) >= $${params.length}`);
+  } else if (endParts) {
+    params.push(endParts.year * 12 + endParts.month);
+    conditions.push(`(year * 12 + month) <= $${params.length}`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const result = await db.query(
+    `SELECT * FROM tb_brand_mission ${whereClause} ORDER BY year DESC, month DESC, brand_name ASC`,
+    params
+  );
+  return result.rows;
+};
+
+/**
+ * Get all slots for a brand (or all brands) within an optional [startDate, endDate] range
+ */
+const getSlotsByDateRange = async (brandId = 'all', startDate = null, endDate = null) => {
+  const conditions = [];
+  const params = [];
+
+  if (brandId && brandId !== 'all') {
+    params.push(brandId);
+    conditions.push(`m.brand_id = $${params.length}`);
+  }
+  if (startDate) {
+    params.push(startDate);
+    conditions.push(`s.planned_date >= $${params.length}`);
+  }
+  if (endDate) {
+    params.push(endDate);
+    conditions.push(`s.planned_date <= $${params.length}`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const result = await db.query(
+    `SELECT s.*, m.brand_id, m.brand_name, m.month, m.year,
+            p.id as post_id, p.fb_post_id, p.status as post_status, p.published_time, p.scheduled_time,
+            p.message as post_message, p.media_url, p.thumbnail_url, p.page_id, p.media_type
+     FROM tb_brand_mission_slot s
+     JOIN tb_brand_mission m ON m.id = s.mission_id
+     LEFT JOIN tb_post_tracker p ON p.id = s.linked_post_id
+     ${whereClause}
+     ORDER BY ${SLOT_ORDER_SQL}`,
+    params
   );
   return result.rows;
 };
@@ -92,7 +178,7 @@ const getSlotsForBrandAndMonth = async (brandId, month, year) => {
     queryStr += ` AND m.brand_id = $${params.length}`;
   }
 
-  queryStr += ` ORDER BY s.planned_date ASC, s.id ASC`;
+  queryStr += ` ORDER BY ${SLOT_ORDER_SQL}`;
 
   const result = await db.query(queryStr, params);
   return result.rows;
@@ -111,6 +197,8 @@ const saveMissionSlots = async (missionId, slots = []) => {
 
     const insertedSlots = [];
     for (const slot of slots) {
+      const contentType = slot.content_type || 'photo';
+      const normalizedTimeWindow = normalizeSlotTimeWindow(slot.time_window, contentType);
       const res = await client.query(
         `INSERT INTO tb_brand_mission_slot 
            (mission_id, planned_date, content_type, time_window, notes, linked_post_id, slot_status)
@@ -119,8 +207,8 @@ const saveMissionSlots = async (missionId, slots = []) => {
         [
           missionId,
           slot.planned_date,
-          slot.content_type || 'photo',
-          slot.time_window || null,
+          contentType,
+          normalizedTimeWindow,
           slot.notes || null,
           slot.linked_post_id || null,
           slot.slot_status || 'planned'
@@ -247,14 +335,73 @@ const updateSlot = async (slotId, data) => {
 };
 
 /**
+ * Batch update dates/time windows for multiple slots inside a single DB transaction.
+ */
+const reorderSlotsBatch = async (updates = []) => {
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const updatedRows = [];
+
+    for (const item of updates) {
+      const fields = [];
+      const values = [];
+      let idx = 1;
+
+      if (item.planned_date !== undefined) {
+        fields.push(`planned_date = $${idx++}`);
+        values.push(item.planned_date);
+      }
+      if (item.time_window !== undefined) {
+        fields.push(`time_window = $${idx++}`);
+        values.push(item.time_window);
+      }
+      if (item.slot_status !== undefined) {
+        fields.push(`slot_status = $${idx++}`);
+        values.push(item.slot_status);
+      }
+      if (item.missed_reason !== undefined) {
+        fields.push(`missed_reason = $${idx++}`);
+        values.push(item.missed_reason);
+      }
+      if (item.resolution_notes !== undefined) {
+        fields.push(`resolution_notes = $${idx++}`);
+        values.push(item.resolution_notes);
+      }
+
+      if (fields.length > 0) {
+        fields.push('updated_at = CURRENT_TIMESTAMP');
+        values.push(item.id);
+        const res = await client.query(
+          `UPDATE tb_brand_mission_slot SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
+          values
+        );
+        if (res.rows[0]) {
+          updatedRows.push(res.rows[0]);
+        }
+      }
+    }
+
+    await client.query('COMMIT');
+    return updatedRows;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+/**
  * Create a single deliverable slot
  */
 const createSlot = async (missionId, { planned_date, content_type = 'photo', time_window = null, notes = null }) => {
+  const normalizedTimeWindow = normalizeSlotTimeWindow(time_window, content_type);
   const result = await db.query(
     `INSERT INTO tb_brand_mission_slot (mission_id, planned_date, content_type, time_window, notes, slot_status)
      VALUES ($1, $2, $3, $4, $5, 'planned')
      RETURNING *`,
-    [missionId, planned_date, content_type, time_window, notes]
+    [missionId, planned_date, content_type, normalizedTimeWindow, notes]
   );
   await recalculateMissionTargets(missionId);
   return result.rows[0];
@@ -285,6 +432,71 @@ const getMonthDateRange = (month, year) => {
     startStr: new Date(startUtcMs).toISOString(),
     endStr: new Date(endUtcMs).toISOString(),
   };
+};
+
+/**
+ * Helper to compute [startDate, endDate] UTC ISO range strings aligned to Asia/Phnom_Penh (UTC+7)
+ */
+const getDateRangeIsoBounds = (startDateStr, endDateStr) => {
+  const s = parseYmdParts(startDateStr);
+  const e = parseYmdParts(endDateStr || startDateStr);
+  const startStr = s
+    ? new Date(Date.UTC(s.year, s.month - 1, s.day, 0, 0, 0) - CAMBODIA_OFFSET_MS).toISOString()
+    : null;
+  const endStr = e
+    ? new Date(Date.UTC(e.year, e.month - 1, e.day + 1, 0, 0, 0) - CAMBODIA_OFFSET_MS).toISOString()
+    : null;
+  return { startStr, endStr };
+};
+
+/**
+ * Get published/scheduled posts for brand in an optional [startDate, endDate] range (or all time when null)
+ */
+const getBrandPostsForDateRange = async (brandId = 'all', startDate = null, endDate = null) => {
+  const conditions = [];
+  const params = [];
+
+  if (startDate || endDate) {
+    const { startStr, endStr } = getDateRangeIsoBounds(startDate, endDate);
+    if (startStr && endStr) {
+      params.push(startStr, endStr);
+      conditions.push(`(
+        (published_time IS NOT NULL AND published_time >= $1 AND published_time < $2)
+        OR
+        (scheduled_time IS NOT NULL AND scheduled_time >= $1 AND scheduled_time < $2)
+      )`);
+    } else if (startStr) {
+      params.push(startStr);
+      conditions.push(`(
+        (published_time IS NOT NULL AND published_time >= $1)
+        OR
+        (scheduled_time IS NOT NULL AND scheduled_time >= $1)
+      )`);
+    } else if (endStr) {
+      params.push(endStr);
+      conditions.push(`(
+        (published_time IS NOT NULL AND published_time < $1)
+        OR
+        (scheduled_time IS NOT NULL AND scheduled_time < $1)
+      )`);
+    }
+  } else {
+    conditions.push(`(published_time IS NOT NULL OR scheduled_time IS NOT NULL)`);
+  }
+
+  if (brandId && brandId !== 'all') {
+    params.push(brandId);
+    conditions.push(`brand_id = $${params.length}`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const result = await db.query(
+    `SELECT id, brand_id, product_id, status, media_type, published_time, scheduled_time, message, media_url, thumbnail_url, fb_post_id, page_id
+     FROM tb_post_tracker
+     ${whereClause}`,
+    params
+  );
+  return result.rows;
 };
 
 /**
@@ -503,7 +715,7 @@ const getAllSlotsWithMissionsForMonth = async (month, year) => {
      JOIN tb_brand_mission m ON m.id = s.mission_id
      LEFT JOIN tb_post_tracker p ON p.id = s.linked_post_id
      WHERE m.month = $1 AND m.year = $2
-     ORDER BY s.planned_date ASC, s.id ASC`,
+     ORDER BY ${SLOT_ORDER_SQL}`,
     [parseInt(month, 10), parseInt(year, 10)]
   );
   return result.rows;
@@ -553,15 +765,19 @@ const deleteMission = async (missionId) => {
 module.exports = {
   getMission,
   getAllMissionsForMonth,
+  getMissionsForDateRange,
   getContractedBrands,
   deleteMission,
   upsertMission,
   getSlotsByMissionId,
   getSlotsForBrandAndMonth,
+  getSlotsByDateRange,
   saveMissionSlots,
   getBrandPostsForMonth,
+  getBrandPostsForDateRange,
   getSlotById,
   updateSlot,
+  reorderSlotsBatch,
   createSlot,
   deleteSlot,
   recalculateMissionTargets,

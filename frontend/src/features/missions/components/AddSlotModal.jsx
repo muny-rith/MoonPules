@@ -1,6 +1,13 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Plus, AlertCircle } from 'lucide-react';
 import { Modal, ModalHeader, ModalBody, ModalFooter, Button, Select, Input, DatePicker } from '../../../shared/components/ui';
+import { useCalendarSlots } from '../../../shared/hooks/queries';
+import {
+  isLiveContentType,
+  normalizeLiveTimeWindow,
+  pickNextLiveTimeForDay,
+} from '../../../shared/utils/liveTimeWindows';
+import { LiveTimeInput } from './LiveTimeInput';
 
 export const AddSlotModal = ({
   isOpen,
@@ -27,11 +34,17 @@ export const AddSlotModal = ({
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
+  const { data: allMonthSlots = [] } = useCalendarSlots('all', month, year);
+
+  const pickLiveDefault = (dateStr) => {
+    const daySlots = (allMonthSlots || []).filter((s) => (s.planned_date_str || '') === dateStr);
+    return pickNextLiveTimeForDay(daySlots);
+  };
 
   const formatOptions = useMemo(() => [
-    { value: 'photo', label: '🖼️ Poster (Photo)' },
-    { value: 'live', label: '🎥 Live Stream' },
-    { value: 'video', label: '🎬 Short Video / Reel' },
+    { value: 'photo', label: '🖼️ Poster' },
+    { value: 'live', label: '🎥 Live' },
+    { value: 'video', label: '🎬 Video' },
   ], []);
 
   const padM = String(month).padStart(2, '0');
@@ -67,7 +80,9 @@ export const AddSlotModal = ({
         year,
         planned_date: plannedDate,
         content_type: contentType,
-        time_window: timeWindow,
+        time_window: isLiveContentType(contentType)
+          ? normalizeLiveTimeWindow(timeWindow, 'live') || pickLiveDefault(plannedDate)
+          : '',
         notes,
       });
       onClose();
@@ -145,24 +160,42 @@ export const AddSlotModal = ({
               onChange={(val) => {
                 const value = val && typeof val === 'object' && 'target' in val ? val.target.value : val;
                 setContentType(value);
+                if (isLiveContentType(value)) {
+                  setTimeWindow((prev) => normalizeLiveTimeWindow(prev, 'live') || pickLiveDefault(plannedDate));
+                } else {
+                  setTimeWindow('');
+                }
               }}
               placeholder="Select format..."
             />
           </div>
 
-          {/* Time Window using Global Input */}
+          {/* Time Window: editable custom time or 3 presets; disabled for Photo & Video */}
           <div style={{ marginBottom: '14px' }}>
             <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '6px' }}>
-              Time Window (Optional)
+              Time Window
             </label>
-            <Input
-              type="text"
-              placeholder={contentType === 'live' ? 'e.g. 01:00 PM - 05:00 PM' : 'e.g. 10:00 AM, Evening'}
-              value={timeWindow}
-              onChange={(e) => setTimeWindow(e.target.value)}
-              className="m-0"
-              style={{ height: '38px' }}
-            />
+            {isLiveContentType(contentType) ? (
+              <LiveTimeInput
+                value={timeWindow}
+                onChange={(val) => setTimeWindow(val)}
+                placeholder="Select shift or type (e.g. 13:00-15:00)"
+              />
+            ) : (
+              <Input
+                type="text"
+                placeholder="No fixed time"
+                value=""
+                disabled
+                className="m-0"
+                style={{
+                  height: '38px',
+                  backgroundColor: '#f8fafc',
+                  color: '#94a3b8',
+                  cursor: 'not-allowed',
+                }}
+              />
+            )}
           </div>
 
           {/* Notes using Global Input */}

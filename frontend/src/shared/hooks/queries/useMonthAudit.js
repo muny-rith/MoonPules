@@ -2,14 +2,20 @@ import { useQuery } from '@tanstack/react-query';
 import { queryKeys } from '../../utils/queryKeys';
 import * as missionApi from '../../../features/missions/api/missionApi';
 
-export const useMonthAudit = (month, year, options = {}) => {
+export const useMonthAudit = (monthOrFilter, year, options = {}) => {
+  const isFilterObj = typeof monthOrFilter === 'object' && monthOrFilter !== null;
+  const resolvedOptions = isFilterObj ? (year || {}) : options;
+  const isEnabled = isFilterObj
+    ? Boolean(monthOrFilter.startDate || monthOrFilter.endDate || monthOrFilter.range === 'all')
+    : Boolean(monthOrFilter && year);
+
   return useQuery({
-    queryKey: queryKeys.missions.audit(month, year),
-    queryFn: () => missionApi.getMonthAudit(month, year),
+    queryKey: queryKeys.missions.audit(monthOrFilter, isFilterObj ? undefined : year),
+    queryFn: () => missionApi.getMonthAudit(monthOrFilter, isFilterObj ? undefined : year),
     staleTime: 2 * 60 * 1000, // 2 minutes fresh cache
     select: (data) => (Array.isArray(data) ? data : []),
-    enabled: Boolean(month && year),
-    ...options,
+    enabled: isEnabled,
+    ...resolvedOptions,
   });
 };
 

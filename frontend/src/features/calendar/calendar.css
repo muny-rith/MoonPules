@@ -694,8 +694,23 @@
 .brand-cal-slot-status-wrap {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.brand-cal-live-shift-badge {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: #64748b;
+  letter-spacing: 0.02em;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
 }
 
 .brand-cal-status-pill {
@@ -1712,4 +1727,157 @@
 
 .legend-dot.is-remaining {
   background-color: #cbd5e1;
+}
+
+/* Drag & Drop Visual Feedback (Calendar Grid & Day Detail Modal) */
+.brand-cal-slot-card.is-draggable {
+  cursor: grab;
+}
+
+.brand-cal-slot-card.is-draggable:active {
+  cursor: grabbing;
+}
+
+.brand-cal-slot-card.is-drag-locked {
+  cursor: pointer;
+}
+
+.brand-cal-slot-card.is-dragging {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
+
+.brand-cal-day-cell.is-drop-target {
+  background-color: #eff6ff;
+  box-shadow: inset 0 0 0 2px #3b82f6;
+}
+
+.brand-cal-day-cell.is-drop-disabled {
+  opacity: 0.65;
+}
+
+.brand-cal-drop-indicator {
+  height: 3px;
+  border-radius: 999px;
+  background-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  margin: 1px 0;
+  pointer-events: none;
+}
+
+.brand-cal-modal-slot.is-modal-draggable {
+  cursor: grab;
+}
+
+.brand-cal-modal-slot.is-modal-draggable:active {
+  cursor: grabbing;
+}
+
+.brand-cal-modal-slot.is-modal-dragging {
+  opacity: 0.45;
+}
+
+.brand-cal-modal-slot.is-drop-before {
+  box-shadow: inset 0 3px 0 0 #2563eb;
+}
+
+.brand-cal-modal-slot.is-drop-after {
+  box-shadow: inset 0 -3px 0 0 #2563eb;
+}
+
+.brand-cal-modal-drag-handle {
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: grab;
+}
+
+.brand-cal-modal-slot:hover .brand-cal-modal-drag-handle {
+  color: #475569;
+}
+
+.brand-cal-modal-lock-icon {
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.brand-cal-slot-card.is-draft-modified {
+  border-color: #3b82f6;
+  background-color: #eff6ff;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.25);
+}
+
+.brand-cal-modal-slot.is-draft-modified {
+  border-color: #3b82f6;
+  background-color: #f8fbff;
+}
+
+/* Floating Bottom Save / Cancel Bar */
+@keyframes brandCalBarSlideUp {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.brand-cal-save-bar {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 10px 14px 10px 18px;
+  background-color: #0f172a;
+  color: #f8fafc;
+  border-radius: 12px;
+  border: 1px solid #334155;
+  box-shadow: 0 18px 36px -8px rgba(15, 23, 42, 0.42), 0 6px 12px -4px rgba(15, 23, 42, 0.24);
+  animation: brandCalBarSlideUp 0.18s ease-out;
+}
+
+.brand-cal-save-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.brand-cal-save-bar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28);
+  flex-shrink: 0;
+}
+
+.brand-cal-save-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-cal-save-bar .ui-btn-outline {
+  background-color: transparent;
+  border-color: #475569;
+  color: #e2e8f0;
+}
+
+.brand-cal-save-bar .ui-btn-outline:hover:not(:disabled) {
+  background-color: #1e293b;
+  border-color: #64748b;
+  color: #ffffff;
 }

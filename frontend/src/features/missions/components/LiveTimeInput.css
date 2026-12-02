@@ -1,0 +1,144 @@
+.ui-live-time-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.ui-live-time-control {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 38px;
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  overflow: hidden;
+}
+
+.ui-live-time-control:hover:not(.is-disabled) {
+  border-color: #94a3b8;
+}
+
+.ui-live-time-control.is-open,
+.ui-live-time-control:focus-within:not(.is-disabled) {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+}
+
+.ui-live-time-control.is-disabled {
+  background-color: #f8fafc;
+  cursor: not-allowed;
+}
+
+.ui-live-time-input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  padding: 0 4px 0 11px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #0f172a;
+  font-family: inherit;
+}
+
+.ui-live-time-input::placeholder {
+  color: #94a3b8;
+  font-weight: 400;
+}
+
+.ui-live-time-toggle {
+  height: 100%;
+  width: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-left: 1px solid #f1f5f9;
+  color: #64748b;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.ui-live-time-toggle:hover:not(:disabled) {
+  color: #1d4ed8;
+  background-color: #f8fafc;
+}
+
+.ui-live-time-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-width: 215px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.16);
+  padding: 5px;
+  z-index: 9999;
+}
+
+.ui-live-time-menu.is-bottom {
+  top: calc(100% + 5px);
+}
+
+.ui-live-time-menu.is-top {
+  bottom: calc(100% + 5px);
+}
+
+.ui-live-time-option {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  transition: background-color 0.12s ease;
+}
+
+.ui-live-time-option:hover {
+  background-color: #f8fafc;
+}
+
+.ui-live-time-option.is-selected {
+  background-color: #eff6ff;
+}
+
+.ui-live-time-option-main {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.ui-live-time-option.is-selected .ui-live-time-option-main {
+  color: #1d4ed8;
+}
+
+.ui-live-time-option-sub {
+  font-size: 11px;
+  color: #64748b;
+  font-weight: 500;
+  margin-left: auto;
+}
+
+.ui-live-time-hint {
+  margin-top: 4px;
+  padding: 5px 8px 3px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 10.5px;
+  color: #64748b;
+  line-height: 1.3;
+}

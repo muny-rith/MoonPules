@@ -9,4 +9,5 @@ export { DateRangeFilter } from './DateRangeFilter';
 export { DatePicker } from './DatePicker/DatePicker';
 export { SortableHeader } from './SortableHeader';
 export { TablePagination, useTablePagination } from './TablePagination';
+export { ScaledPreviewPage } from './ScaledPreviewPage';
 

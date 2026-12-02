@@ -1,4 +1,8 @@
 const missionsRepo = require('./missions.repository');
+const { normalizeSlotTimeWindow, parseYmdParts } = require('./liveTimeWindows');
+
+const isSlotLockedRecord = (slot) =>
+  Boolean(slot && (slot.linked_post_id || slot.is_compensated || slot.slot_status === 'compensated'));
 
 const APP_TIME_ZONE = 'Asia/Phnom_Penh';
 const appDateFormatter = new Intl.DateTimeFormat('en-CA', {
@@ -79,20 +83,9 @@ const findMatchingPostForSlot = (slot, dayPosts, usedPostIds = new Set()) => {
 };
 
 /**
- * Get mission details and calculate day-by-day execution status
+ * Shared helper: enriches a brand's slots with linked/matched posts and computes summary metrics.
  */
-const getMissionWithProgress = async (brandId, month, year) => {
-  const mission = await missionsRepo.getMission(brandId, month, year);
-  if (!mission) {
-    return null;
-  }
-
-  const slots = await missionsRepo.getSlotsByMissionId(mission.id);
-  const posts = await missionsRepo.getBrandPostsForMonth(brandId, month, year);
-
-  const todayStr = formatLocalDateStr(new Date());
-
-  // Group actual posts by date string "YYYY-MM-DD"
+const enrichBrandSlotsAndSummarize = (slots = [], posts = [], todayStr = formatLocalDateStr(new Date())) => {
   const postsByDate = {};
   posts.forEach((post) => {
     const dStr = formatLocalDateStr(post.published_time || post.scheduled_time);
@@ -101,70 +94,82 @@ const getMissionWithProgress = async (brandId, month, year) => {
   });
 
   const usedPostIds = new Set();
-  // Sort slots so that live and video claim matching posts first, then photo
-  const sortedSlotIndices = slots
-    .map((s, idx) => ({ s, idx }))
-    .sort((a, b) => {
-      const order = { live: 1, video: 2, photo: 3 };
-      const oA = order[a.s.content_type?.toLowerCase()] || 3;
-      const oB = order[b.s.content_type?.toLowerCase()] || 3;
-      return oA - oB;
-    });
+  slots.forEach((s) => {
+    if (s.linked_post_id) usedPostIds.add(s.linked_post_id);
+  });
 
-  const matchingPostsBySlotId = new Map();
-  for (const { s } of sortedSlotIndices) {
-    const slotDateStr = formatLocalDateStr(s.planned_date);
+  const unlinkedSlots = slots.filter(
+    (s) => (!s.linked_post_id || !s.post_status) && s.slot_status !== 'missed' && s.slot_status !== 'waived'
+  );
+  const sortedUnlinked = [...unlinkedSlots].sort((a, b) => {
+    const order = { live: 1, video: 2, photo: 3 };
+    const oA = order[a.content_type?.toLowerCase()] || 3;
+    const oB = order[b.content_type?.toLowerCase()] || 3;
+    return oA - oB;
+  });
+
+  const fallbackMatchBySlotId = new Map();
+  for (const slot of sortedUnlinked) {
+    const slotDateStr = formatLocalDateStr(slot.planned_date);
     const dayPosts = postsByDate[slotDateStr] || [];
-    const match = findMatchingPostForSlot(s, dayPosts, usedPostIds);
+    const match = findMatchingPostForSlot(slot, dayPosts, usedPostIds);
     if (match) {
       usedPostIds.add(match.id);
-      matchingPostsBySlotId.set(s.id, match);
+      fallbackMatchBySlotId.set(slot.id, match);
     }
   }
 
   let completedSlots = 0;
+  let scheduledSlots = 0;
   let missedSlots = 0;
   let plannedSlots = 0;
 
   const enrichedSlots = slots.map((slot) => {
     const slotDateStr = formatLocalDateStr(slot.planned_date);
-    const matchingPost = matchingPostsBySlotId.get(slot.id);
-
-    let computedStatus = 'planned';
-    let linkedPost = null;
+    const isWaived = slot.slot_status === 'waived';
 
     if (slot.linked_post_id && slot.post_status) {
       const isPublished = slot.post_status === 'published';
       const isScheduled = slot.post_status === 'scheduled';
       const isCompensated = slot.is_compensated === true || slot.slot_status === 'compensated';
-      computedStatus = isPublished
+      const status = isPublished
         ? (isCompensated ? 'compensated' : 'completed')
         : isScheduled
         ? 'scheduled'
         : (slotDateStr < todayStr ? 'missed' : 'planned');
 
-      if (computedStatus === 'completed' || computedStatus === 'compensated') {
-        completedSlots += 1;
-      } else if (computedStatus === 'missed') {
-        missedSlots += 1;
-      } else {
-        plannedSlots += 1;
-      }
+      if (status === 'completed' || status === 'compensated') completedSlots += 1;
+      else if (status === 'scheduled') scheduledSlots += 1;
+      else if (status === 'missed') missedSlots += 1;
+      else plannedSlots += 1;
 
-      linkedPost = {
-        id: slot.linked_post_id,
-        status: slot.post_status,
-        media_type: slot.media_type || slot.content_type,
-        published_time: slot.published_time,
-        scheduled_time: slot.scheduled_time,
-        message: slot.post_message,
-        media_url: slot.media_url,
-        thumbnail_url: slot.thumbnail_url,
-        fb_post_id: slot.fb_post_id,
-        page_id: slot.page_id,
+      return {
+        ...slot,
+        planned_date_str: slotDateStr,
+        computed_status: status,
+        is_compensated: isCompensated,
+        linked_post: {
+          id: slot.linked_post_id,
+          status: slot.post_status,
+          media_type: slot.media_type || slot.content_type,
+          published_time: slot.published_time,
+          scheduled_time: slot.scheduled_time,
+          message: slot.post_message,
+          media_url: slot.media_url,
+          thumbnail_url: slot.thumbnail_url,
+          fb_post_id: slot.fb_post_id,
+          page_id: slot.page_id,
+        },
+        is_planned_slot: true,
       };
-    } else if (matchingPost && matchingPost.status === 'published') {
-      computedStatus = 'completed';
+    }
+
+    const matchingPost = !isWaived ? fallbackMatchBySlotId.get(slot.id) : null;
+    let status = slot.slot_status || 'planned';
+    let linkedPost = null;
+
+    if (matchingPost && matchingPost.status === 'published') {
+      status = 'completed';
       completedSlots += 1;
       linkedPost = {
         id: matchingPost.id,
@@ -178,7 +183,8 @@ const getMissionWithProgress = async (brandId, month, year) => {
         page_id: matchingPost.page_id,
       };
     } else if (matchingPost && matchingPost.status === 'scheduled') {
-      computedStatus = 'scheduled';
+      status = 'scheduled';
+      scheduledSlots += 1;
       linkedPost = {
         id: matchingPost.id,
         status: matchingPost.status,
@@ -188,51 +194,133 @@ const getMissionWithProgress = async (brandId, month, year) => {
         fb_post_id: matchingPost.fb_post_id,
         page_id: matchingPost.page_id,
       };
-    } else if (slotDateStr < todayStr) {
-      computedStatus = 'missed';
+    } else if (isWaived) {
+      status = 'waived';
+    } else if (slotDateStr < todayStr || slot.slot_status === 'missed') {
+      status = 'missed';
       missedSlots += 1;
     } else {
-      computedStatus = 'planned';
+      status = 'planned';
       plannedSlots += 1;
     }
 
     return {
       ...slot,
       planned_date_str: slotDateStr,
-      computed_status: computedStatus,
+      computed_status: status,
       is_compensated: slot.is_compensated === true || slot.slot_status === 'compensated',
       linked_post: linkedPost,
+      is_planned_slot: true,
     };
   });
 
   const totalSlots = enrichedSlots.length;
   const completionRate = totalSlots > 0 ? Math.round((completedSlots / totalSlots) * 100) : 0;
 
-  // Breakdown by format
+  let statusLabel = 'in_progress';
+  if (totalSlots > 0 && completionRate === 100) {
+    statusLabel = 'completed';
+  } else if (missedSlots > 0) {
+    statusLabel = 'incomplete';
+  }
+
   const postersTarget = enrichedSlots.filter((s) => s.content_type === 'photo').length;
   const postersCompleted = enrichedSlots.filter((s) => s.content_type === 'photo' && (s.computed_status === 'completed' || s.computed_status === 'compensated')).length;
+  const postersScheduled = enrichedSlots.filter((s) => s.content_type === 'photo' && s.computed_status === 'scheduled').length;
 
   const livesTarget = enrichedSlots.filter((s) => s.content_type === 'live').length;
   const livesCompleted = enrichedSlots.filter((s) => s.content_type === 'live' && (s.computed_status === 'completed' || s.computed_status === 'compensated')).length;
+  const livesScheduled = enrichedSlots.filter((s) => s.content_type === 'live' && s.computed_status === 'scheduled').length;
 
   const videosTarget = enrichedSlots.filter((s) => s.content_type === 'video').length;
   const videosCompleted = enrichedSlots.filter((s) => s.content_type === 'video' && (s.computed_status === 'completed' || s.computed_status === 'compensated')).length;
-  const compensatedCount = enrichedSlots.filter((s) => s.computed_status === 'compensated').length;
+  const videosScheduled = enrichedSlots.filter((s) => s.content_type === 'video' && s.computed_status === 'scheduled').length;
+
+  const compensatedCount = enrichedSlots.filter((s) => s.computed_status === 'compensated' || s.is_compensated).length;
+  const completedOnTimeCount = enrichedSlots.filter((s) => s.computed_status === 'completed' && !s.is_compensated).length;
+  const waivedCount = enrichedSlots.filter((s) => s.computed_status === 'waived' || s.slot_status === 'waived').length;
+  const onTimeRate = totalSlots > 0 ? Math.round((completedOnTimeCount / totalSlots) * 100) : 0;
+
+  const coveredSlots = completedSlots + scheduledSlots;
+  const remainingSlots = Math.max(0, totalSlots - coveredSlots);
+  const scheduleCoverageRate = totalSlots > 0 ? Math.round((coveredSlots / totalSlots) * 100) : 0;
+  const isFullyScheduled = totalSlots > 0 && coveredSlots >= totalSlots;
+
+  return {
+    total_slots: totalSlots,
+    completed_slots: completedSlots,
+    scheduled_slots: scheduledSlots,
+    covered_slots: coveredSlots,
+    remaining_slots: remainingSlots,
+    schedule_coverage_rate: scheduleCoverageRate,
+    is_fully_scheduled: isFullyScheduled,
+    completed_on_time_slots: completedOnTimeCount,
+    compensated_slots: compensatedCount,
+    missed_slots: missedSlots,
+    waived_slots: waivedCount,
+    planned_slots: plannedSlots,
+    completion_rate: completionRate,
+    on_time_rate: onTimeRate,
+    status: statusLabel,
+    breakdown: {
+      posters: { target: postersTarget, completed: postersCompleted, scheduled: postersScheduled },
+      lives: { target: livesTarget, completed: livesCompleted, scheduled: livesScheduled },
+      videos: { target: videosTarget, completed: videosCompleted, scheduled: videosScheduled },
+    },
+    slots: enrichedSlots,
+  };
+};
+
+/**
+ * Get mission details and calculate day-by-day execution status for a month
+ */
+const getMissionWithProgress = async (brandId, month, year) => {
+  const mission = await missionsRepo.getMission(brandId, month, year);
+  if (!mission) {
+    return null;
+  }
+
+  const [slots, posts] = await Promise.all([
+    missionsRepo.getSlotsByMissionId(mission.id),
+    missionsRepo.getBrandPostsForMonth(brandId, month, year),
+  ]);
+
+  const summary = enrichBrandSlotsAndSummarize(slots, posts, formatLocalDateStr(new Date()));
 
   return {
     ...mission,
-    total_slots: totalSlots,
-    completed_slots: completedSlots,
-    compensated_slots: compensatedCount,
-    missed_slots: missedSlots,
-    planned_slots: plannedSlots,
-    completion_rate: completionRate,
-    breakdown: {
-      posters: { target: postersTarget, completed: postersCompleted },
-      lives: { target: livesTarget, completed: livesCompleted },
-      videos: { target: videosTarget, completed: videosCompleted },
-    },
-    slots: enrichedSlots,
+    has_blueprint: true,
+    ...summary,
+  };
+};
+
+/**
+ * Get mission progress across an arbitrary [startDate, endDate] range or all time
+ */
+const getMissionProgressByRange = async (brandId, { startDate = null, endDate = null, range = null } = {}) => {
+  const effectiveStart = range === 'all' ? null : (startDate || endDate || null);
+  const effectiveEnd = range === 'all' ? null : (endDate || startDate || null);
+
+  const [missions, slots, posts] = await Promise.all([
+    missionsRepo.getMissionsForDateRange(brandId, effectiveStart, effectiveEnd),
+    missionsRepo.getSlotsByDateRange(brandId, effectiveStart, effectiveEnd),
+    missionsRepo.getBrandPostsForDateRange(brandId, effectiveStart, effectiveEnd),
+  ]);
+
+  if ((!missions || missions.length === 0) && (!slots || slots.length === 0)) {
+    return null;
+  }
+
+  const summary = enrichBrandSlotsAndSummarize(slots, posts, formatLocalDateStr(new Date()));
+
+  return {
+    brand_id: brandId,
+    brand_name: missions[0]?.brand_name || slots[0]?.brand_name || null,
+    has_blueprint: true,
+    start_date: effectiveStart,
+    end_date: effectiveEnd,
+    range: range || null,
+    ...summary,
   };
 };
 
@@ -264,7 +352,12 @@ const saveMissionWithSlots = async ({
     notes,
   });
 
-  const savedSlots = await missionsRepo.saveMissionSlots(mission.id, slots);
+  const normalizedSlots = slots.map((s) => ({
+    ...s,
+    time_window: normalizeSlotTimeWindow(s.time_window, s.content_type || 'photo'),
+  }));
+
+  const savedSlots = await missionsRepo.saveMissionSlots(mission.id, normalizedSlots);
   return getMissionWithProgress(brand_id, month, year);
 };
 
@@ -601,6 +694,100 @@ const getMonthAudit = async (month, year) => {
 };
 
 /**
+ * Get calendar slots across an arbitrary [startDate, endDate] range or all time
+ */
+const getCalendarSlotsByRange = async (brandId = 'all', { startDate = null, endDate = null, range = null } = {}) => {
+  const effectiveStart = range === 'all' ? null : (startDate || endDate || null);
+  const effectiveEnd = range === 'all' ? null : (endDate || startDate || null);
+
+  const [slots, posts] = await Promise.all([
+    missionsRepo.getSlotsByDateRange(brandId, effectiveStart, effectiveEnd),
+    missionsRepo.getBrandPostsForDateRange(brandId, effectiveStart, effectiveEnd),
+  ]);
+
+  if (!slots || slots.length === 0) return [];
+
+  const todayStr = formatLocalDateStr(new Date());
+  const slotsByBrand = new Map();
+  slots.forEach((slot) => {
+    const key = String(slot.brand_id);
+    if (!slotsByBrand.has(key)) slotsByBrand.set(key, []);
+    slotsByBrand.get(key).push(slot);
+  });
+
+  const postsByBrand = new Map();
+  posts.forEach((post) => {
+    const key = String(post.brand_id);
+    if (!postsByBrand.has(key)) postsByBrand.set(key, []);
+    postsByBrand.get(key).push(post);
+  });
+
+  const enrichedAll = [];
+  for (const [bId, bSlots] of slotsByBrand.entries()) {
+    const bPosts = postsByBrand.get(bId) || [];
+    const { slots: enriched } = enrichBrandSlotsAndSummarize(bSlots, bPosts, todayStr);
+    enrichedAll.push(...enriched);
+  }
+
+  return enrichedAll.sort((a, b) => {
+    const cmp = (a.planned_date_str || '').localeCompare(b.planned_date_str || '');
+    return cmp !== 0 ? cmp : (a.id || 0) - (b.id || 0);
+  });
+};
+
+/**
+ * Get Audit across an arbitrary [startDate, endDate] range or all time
+ */
+const getAuditByRange = async ({ startDate = null, endDate = null, range = null } = {}) => {
+  const effectiveStart = range === 'all' ? null : (startDate || endDate || null);
+  const effectiveEnd = range === 'all' ? null : (endDate || startDate || null);
+
+  const [slots, posts] = await Promise.all([
+    missionsRepo.getSlotsByDateRange('all', effectiveStart, effectiveEnd),
+    missionsRepo.getBrandPostsForDateRange('all', effectiveStart, effectiveEnd),
+  ]);
+
+  if (!slots || slots.length === 0) return [];
+
+  const todayStr = formatLocalDateStr(new Date());
+
+  const brandGroupMap = new Map();
+  slots.forEach((slot) => {
+    const bId = String(slot.brand_id);
+    if (!brandGroupMap.has(bId)) {
+      brandGroupMap.set(bId, {
+        brand_id: slot.brand_id,
+        brand_name: slot.brand_name,
+        slots: [],
+      });
+    }
+    brandGroupMap.get(bId).slots.push(slot);
+  });
+
+  const postsByBrand = new Map();
+  posts.forEach((post) => {
+    const bId = String(post.brand_id);
+    if (!postsByBrand.has(bId)) postsByBrand.set(bId, []);
+    postsByBrand.get(bId).push(post);
+  });
+
+  const auditList = [];
+  for (const [bId, group] of brandGroupMap.entries()) {
+    const summary = enrichBrandSlotsAndSummarize(group.slots, postsByBrand.get(bId) || [], todayStr);
+    auditList.push({
+      brand_id: group.brand_id,
+      brand_name: group.brand_name,
+      start_date: effectiveStart,
+      end_date: effectiveEnd,
+      range: range || null,
+      ...summary,
+    });
+  }
+
+  return auditList.sort((a, b) => (a.brand_name || '').localeCompare(b.brand_name || ''));
+};
+
+/**
  * EVENT-DRIVEN AUTO-RECONCILIATION ENGINE
  * Called when a post is created, published, scheduled, or synced from ANY channel (Planner, Task, Facebook Native)
  */
@@ -724,7 +911,53 @@ const updateSlot = async (slotId, data) => {
     err.status = 404;
     throw err;
   }
-  const updated = await missionsRepo.updateSlot(slotId, data);
+
+  const existingDateStr = formatLocalDateStr(existing.planned_date);
+  const nextData = { ...data };
+  const effectiveContentType = data.content_type !== undefined ? data.content_type : existing.content_type;
+
+  const isDateChanging = data.planned_date !== undefined && data.planned_date !== existingDateStr;
+  const isTimeChanging =
+    data.time_window !== undefined &&
+    normalizeSlotTimeWindow(data.time_window, effectiveContentType) !==
+      normalizeSlotTimeWindow(existing.time_window, existing.content_type);
+
+  if (isSlotLockedRecord(existing) && (isDateChanging || isTimeChanging)) {
+    const err = new Error('Completed or linked deliverable slots are locked and cannot be moved');
+    err.status = 409;
+    throw err;
+  }
+
+  if (data.planned_date !== undefined) {
+    const parts = parseYmdParts(data.planned_date);
+    if (!parts) {
+      const err = new Error('Invalid planned_date format (expected YYYY-MM-DD)');
+      err.status = 400;
+      throw err;
+    }
+    if (parts.year !== Number(existing.year) || parts.month !== Number(existing.month)) {
+      const err = new Error('Deliverables can only be moved within the same month');
+      err.status = 400;
+      throw err;
+    }
+    if (isDateChanging && data.slot_status === undefined && !isSlotLockedRecord(existing)) {
+      nextData.slot_status = 'planned';
+      nextData.missed_reason = null;
+      nextData.resolution_notes = null;
+    }
+  }
+
+  if (
+    data.time_window !== undefined ||
+    (data.content_type !== undefined && String(data.content_type).toLowerCase() !== 'live')
+  ) {
+    nextData.time_window = normalizeSlotTimeWindow(
+      data.time_window !== undefined ? data.time_window : existing.time_window,
+      effectiveContentType
+    );
+  }
+
+  const updated = await missionsRepo.updateSlot(slotId, nextData);
   if (data.content_type && data.content_type !== existing.content_type) {
     await missionsRepo.recalculateMissionTargets(existing.mission_id);
   }
@@ -732,6 +965,86 @@ const updateSlot = async (slotId, data) => {
     ...updated,
     planned_date_str: formatLocalDateStr(updated.planned_date),
   };
+};
+
+/**
+ * Batch move/reorder deliverable slots atomically (e.g. calendar drag-and-drop or Live slot swaps)
+ */
+const reorderSlots = async (updates = []) => {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    const err = new Error('updates array is required');
+    err.status = 400;
+    throw err;
+  }
+
+  const prepared = [];
+  for (const item of updates) {
+    const slotId = parseInt(item?.id, 10);
+    if (!Number.isFinite(slotId)) {
+      const err = new Error('Each update item must include a valid numeric id');
+      err.status = 400;
+      throw err;
+    }
+
+    const existing = await missionsRepo.getSlotById(slotId);
+    if (!existing) {
+      const err = new Error(`Slot #${slotId} not found`);
+      err.status = 404;
+      throw err;
+    }
+
+    if (isSlotLockedRecord(existing)) {
+      const err = new Error('Completed or linked deliverable slots are locked and cannot be moved');
+      err.status = 409;
+      throw err;
+    }
+
+    const existingDateStr = formatLocalDateStr(existing.planned_date);
+    let nextDate = undefined;
+    let resetMissedFields = false;
+
+    if (item.planned_date !== undefined) {
+      const parts = parseYmdParts(item.planned_date);
+      if (!parts) {
+        const err = new Error(`Invalid planned_date for slot #${slotId}`);
+        err.status = 400;
+        throw err;
+      }
+      if (parts.year !== Number(existing.year) || parts.month !== Number(existing.month)) {
+        const err = new Error('Deliverables can only be moved within the same month');
+        err.status = 400;
+        throw err;
+      }
+      nextDate = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+      if (nextDate !== existingDateStr && item.reset_missed !== false) {
+        resetMissedFields = true;
+      }
+    }
+
+    const nextTimeWindow =
+      item.time_window !== undefined
+        ? normalizeSlotTimeWindow(item.time_window, existing.content_type)
+        : normalizeSlotTimeWindow(existing.time_window, existing.content_type);
+
+    prepared.push({
+      id: slotId,
+      ...(nextDate !== undefined ? { planned_date: nextDate } : {}),
+      time_window: nextTimeWindow,
+      ...(resetMissedFields
+        ? {
+            slot_status: 'planned',
+            missed_reason: null,
+            resolution_notes: null,
+          }
+        : {}),
+    });
+  }
+
+  const rows = await missionsRepo.reorderSlotsBatch(prepared);
+  return rows.map((row) => ({
+    ...row,
+    planned_date_str: formatLocalDateStr(row.planned_date),
+  }));
 };
 
 /**
@@ -770,7 +1083,7 @@ const createSlot = async ({
   const slot = await missionsRepo.createSlot(targetMissionId, {
     planned_date,
     content_type,
-    time_window,
+    time_window: normalizeSlotTimeWindow(time_window, content_type),
     notes,
   });
 
@@ -958,11 +1271,15 @@ const getMissionBrands = async (month = null, year = null) => {
 module.exports = {
   formatLocalDateStr,
   getMissionWithProgress,
+  getMissionProgressByRange,
   saveMissionWithSlots,
   getCalendarSlots,
+  getCalendarSlotsByRange,
   getMonthAudit,
+  getAuditByRange,
   getMissionBrands,
   updateSlot,
+  reorderSlots,
   createSlot,
   deleteSlot,
   getSlotById,

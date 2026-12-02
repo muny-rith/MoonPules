@@ -26,13 +26,23 @@ import {
   PauseCircle,
   X,
   Link2,
-  Settings
+  Settings,
+  GripVertical,
+  Lock
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import * as missionApi from '../../missions/api/missionApi';
 import { useBrands, usePages, useCalendarSlots, useMissionBrands } from '../../../shared/hooks/queries';
 import { queryKeys } from '../../../shared/utils/queryKeys';
 import { invalidatePostAndMissionCaches, invalidateMissionCaches } from '../../../shared/utils/cacheSync';
+import {
+  isLiveContentType,
+  normalizeLiveTimeWindow,
+  getCompactLiveShiftCode,
+  sortDaySlots,
+  isSlotLocked,
+  assignUnlockedLiveTimes,
+} from '../../../shared/utils/liveTimeWindows';
 import { usePostTracker } from '../../postTracker/hooks/usePostTracker';
 import { SafeImage } from '../../../shared/components/ui/SafeImage';
 import { Select, Button, Modal } from '../../../shared/components/ui';
@@ -43,6 +53,7 @@ import { SetMissionModal } from '../../missions/components/SetMissionModal';
 import { CategorizeMissedModal } from '../../missions/components/CategorizeMissedModal';
 import { LinkExistingPostModal } from '../../missions/components/LinkExistingPostModal';
 import { BrandTargetScheduleBar } from '../components/BrandTargetScheduleBar';
+import { ScheduleExportModal } from '../components/ScheduleExportModal';
 import { useToast } from '../../../shared/context/ToastContext';
 import '../../postTracker/planner.css';
 import '../calendar.css';
@@ -286,14 +297,35 @@ export const BrandCalendarPage = () => {
   const queryClient = useQueryClient();
   const toast = useToast();
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isScheduleExportOpen, setIsScheduleExportOpen] = useState(false);
   const [selectedDayDetail, setSelectedDayDetail] = useState(null); // Day Detail Modal state
   const [dayModalTab, setDayModalTab] = useState('targets'); // 'targets' | 'posts'
   const [categorizeSlot, setCategorizeSlot] = useState(null); // Categorize Missed Reason Modal state
   const [linkPostModalSlot, setLinkPostModalSlot] = useState(null); // Link Existing Post Modal state
   const [unlinkConfirmSlot, setUnlinkConfirmSlot] = useState(null); // Sleek In-App Unlink Confirmation Modal state
   const [isUnlinking, setIsUnlinking] = useState(false);
+  const [draggedSlotInfo, setDraggedSlotInfo] = useState(null); // { slot, sourceDateKey }
+  const [gridDropTarget, setGridDropTarget] = useState(null); // { dateKey, insertPosition: 'top' | 'bottom' }
+  const [modalDraggedSlotId, setModalDraggedSlotId] = useState(null);
+  const [modalDropTarget, setModalDropTarget] = useState(null); // { targetSlotId, position: 'before' | 'after' }
+  const [isReordering, setIsReordering] = useState(false);
+  const [pendingSlotDrafts, setPendingSlotDrafts] = useState({}); // { [slotId]: { planned_date_str, time_window, ... } }
+  const [unsavedNavConfirm, setUnsavedNavConfirm] = useState(null); // { label, action }
+  const isDraggingCardRef = useRef(false);
   // TanStack Query: Cached calendar slots (0ms instant render on back navigation)
   const { data: calendarSlots = [], isLoading: loading } = useCalendarSlots(selectedBrandId, monthNumber, yearNumber);
+  const { data: allBrandsCalendarSlots = [] } = useCalendarSlots('all', monthNumber, yearNumber);
+
+  // Warn before closing or refreshing the browser tab while unsaved drag moves exist
+  useEffect(() => {
+    if (Object.keys(pendingSlotDrafts).length === 0) return;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [pendingSlotDrafts]);
 
   // Formatted options for global UI Select components: ONLY brands that have a mission / campaign with clients
   const brandOptions = useMemo(() => {
@@ -374,8 +406,18 @@ export const BrandCalendarPage = () => {
   // Load tracked posts from PostTracker
   const { posts } = usePostTracker({ range: 'all' });
 
-  const handleRefresh = async () => {
-    await invalidatePostAndMissionCaches();
+  const runWithUnsavedGuard = (label, action) => {
+    if (Object.keys(pendingSlotDrafts).length === 0) {
+      action();
+      return;
+    }
+    setUnsavedNavConfirm({ label, action });
+  };
+
+  const handleRefresh = () => {
+    runWithUnsavedGuard('refreshing the calendar', async () => {
+      await invalidatePostAndMissionCaches();
+    });
   };
 
   const handleConfirmUnlink = async () => {
@@ -458,19 +500,19 @@ export const BrandCalendarPage = () => {
   const handlePrevMonth = () => {
     const prev = new Date(currentDate);
     prev.setMonth(prev.getMonth() - 1);
-    updateDateAndUrl(prev);
+    runWithUnsavedGuard('switching months', () => updateDateAndUrl(prev));
   };
 
   const handleNextMonth = () => {
     const next = new Date(currentDate);
     next.setMonth(next.getMonth() + 1);
-    updateDateAndUrl(next);
+    runWithUnsavedGuard('switching months', () => updateDateAndUrl(next));
   };
 
   const handleCurrentMonth = () => {
     const d = new Date();
     d.setDate(1);
-    updateDateAndUrl(d);
+    runWithUnsavedGuard('switching months', () => updateDateAndUrl(d));
   };
 
   // Build Calendar Matrix for the active month (Monday to Sunday)
@@ -535,12 +577,63 @@ export const BrandCalendarPage = () => {
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   }, []);
 
-  // Group planned slots and actual posts by dateKey ("YYYY-MM-DD")
+  const rawMasterPool = useMemo(() => {
+    return allBrandsCalendarSlots && allBrandsCalendarSlots.length > 0
+      ? allBrandsCalendarSlots
+      : calendarSlots;
+  }, [allBrandsCalendarSlots, calendarSlots]);
+
+  const baseSlotsById = useMemo(() => {
+    const map = new Map();
+    (calendarSlots || []).forEach((s) => map.set(Number(s.id), s));
+    (rawMasterPool || []).forEach((s) => map.set(Number(s.id), s));
+    return map;
+  }, [calendarSlots, rawMasterPool]);
+
+  const applyPendingDraftsToList = (list, drafts) => {
+    if (!drafts || Object.keys(drafts).length === 0) return list || [];
+    return (list || []).map((s) => {
+      const draft = drafts[Number(s.id)];
+      if (!draft) return s;
+      return {
+        ...s,
+        planned_date: draft.planned_date,
+        planned_date_str: draft.planned_date_str,
+        time_window: draft.time_window,
+        slot_status: draft.slot_status ?? s.slot_status,
+        missed_reason: draft.missed_reason !== undefined ? draft.missed_reason : s.missed_reason,
+        resolution_notes: draft.resolution_notes !== undefined ? draft.resolution_notes : s.resolution_notes,
+        computed_status: draft.computed_status ?? s.computed_status,
+      };
+    });
+  };
+
+  const draftedCalendarSlots = useMemo(
+    () => applyPendingDraftsToList(calendarSlots, pendingSlotDrafts),
+    [calendarSlots, pendingSlotDrafts]
+  );
+
+  const masterSlotsPool = useMemo(
+    () => applyPendingDraftsToList(rawMasterPool, pendingSlotDrafts),
+    [rawMasterPool, pendingSlotDrafts]
+  );
+
+  const pendingChangesList = useMemo(() => {
+    return Object.entries(pendingSlotDrafts).map(([idStr, draft]) => ({
+      id: Number(idStr),
+      ...(draft.dateChanged ? { planned_date: draft.planned_date_str, reset_missed: true } : {}),
+      time_window: draft.time_window,
+    }));
+  }, [pendingSlotDrafts]);
+
+  const hasPendingChanges = pendingChangesList.length > 0;
+
+  // Group planned slots (with unsaved draft overlay) and actual posts by dateKey ("YYYY-MM-DD")
   const itemsByDate = useMemo(() => {
     const map = new Map();
 
     // 1. Add planned slots
-    calendarSlots.forEach((slot) => {
+    draftedCalendarSlots.forEach((slot) => {
       // If page filter is active and slot is linked to a post, check page match
       if (selectedPageId !== 'all') {
         if (slot.linked_post) {
@@ -580,8 +673,211 @@ export const BrandCalendarPage = () => {
       map.get(key).posts.push(post);
     });
 
+    // Enforce Live-first (LM -> LA1 -> LA2) -> Photo & Video order on every day
+    map.forEach((entry) => {
+      entry.slots = sortDaySlots(entry.slots);
+    });
+
     return map;
-  }, [calendarSlots, posts, selectedBrandId, selectedPageId]);
+  }, [draftedCalendarSlots, posts, selectedBrandId, selectedPageId]);
+
+  const stageSlotDraftUpdates = (patchMap) => {
+    if (!patchMap || patchMap.size === 0) return;
+
+    setPendingSlotDrafts((prev) => {
+      const next = { ...prev };
+      patchMap.forEach((patch, rawId) => {
+        const slotId = Number(rawId);
+        const base = baseSlotsById.get(slotId);
+        if (!base) return;
+
+        const origDate = base.planned_date_str || '';
+        const origTime = normalizeLiveTimeWindow(base.time_window, base.content_type);
+        const currentDraft = next[slotId];
+
+        const nextDate = patch.planned_date_str !== undefined
+          ? patch.planned_date_str
+          : (currentDraft?.planned_date_str ?? origDate);
+        const rawNextTime = patch.time_window !== undefined
+          ? patch.time_window
+          : (currentDraft?.time_window ?? origTime);
+        const nextTime = normalizeLiveTimeWindow(rawNextTime, base.content_type);
+
+        if (nextDate === origDate && nextTime === origTime) {
+          delete next[slotId];
+        } else {
+          const dateChanged = nextDate !== origDate;
+          next[slotId] = {
+            planned_date: nextDate,
+            planned_date_str: nextDate,
+            time_window: isLiveContentType(base.content_type) ? (nextTime || null) : null,
+            dateChanged,
+            ...(dateChanged
+              ? {
+                  slot_status: 'planned',
+                  missed_reason: null,
+                  resolution_notes: null,
+                  computed_status: nextDate < todayKey ? 'missed' : 'planned',
+                }
+              : {}),
+          };
+        }
+      });
+      return next;
+    });
+  };
+
+  const handleSaveDrafts = async () => {
+    if (!hasPendingChanges || isReordering) return false;
+    setIsReordering(true);
+
+    try {
+      const count = pendingChangesList.length;
+      await missionApi.reorderSlots(pendingChangesList);
+      setPendingSlotDrafts({});
+      await invalidateMissionCaches();
+      if (toast?.success) {
+        toast.success(`Saved ${count} schedule ${count === 1 ? 'change' : 'changes'}`);
+      }
+      return true;
+    } catch (err) {
+      if (toast?.error) {
+        toast.error(err?.response?.data?.error || err.message || 'Failed to save schedule changes');
+      }
+      return false;
+    } finally {
+      setIsReordering(false);
+    }
+  };
+
+  const handleDiscardDrafts = () => {
+    if (!hasPendingChanges || isReordering) return;
+    setPendingSlotDrafts({});
+    if (toast?.info) {
+      toast.info('Reverted unsaved schedule changes');
+    }
+  };
+
+  const handleGridCellDrop = (targetDateKey, insertPosition = 'bottom') => {
+    if (!draggedSlotInfo?.slot) return;
+    const { slot: movedSlot, sourceDateKey } = draggedSlotInfo;
+    setDraggedSlotInfo(null);
+    setGridDropTarget(null);
+
+    if (!targetDateKey) return;
+
+    const movedId = Number(movedSlot.id);
+    const movedIsLive = isLiveContentType(movedSlot.content_type);
+
+    if (!movedIsLive) {
+      if (targetDateKey === sourceDateKey) return;
+      const patchMap = new Map([
+        [
+          movedId,
+          {
+            planned_date: targetDateKey,
+            planned_date_str: targetDateKey,
+            time_window: null,
+          },
+        ],
+      ]);
+      stageSlotDraftUpdates(patchMap);
+      return;
+    }
+
+    // Live slot moved across days (or reordered to top/bottom within the same day)
+    const targetDayPosts = itemsByDate.get(targetDateKey)?.posts || [];
+    const existingTargetLives = sortDaySlots(
+      (masterSlotsPool || []).filter(
+        (s) =>
+          Number(s.id) !== movedId &&
+          (s.planned_date_str || '') === targetDateKey &&
+          isLiveContentType(s.content_type)
+      )
+    );
+
+    const lockedTargetLives = [];
+    const unlockedTargetLives = [];
+    existingTargetLives.forEach((s) => {
+      const disp = resolveSlotDisplay(s, targetDateKey, todayKey, targetDayPosts);
+      if (isSlotLocked(s, disp)) {
+        lockedTargetLives.push(s);
+      } else {
+        unlockedTargetLives.push(s);
+      }
+    });
+
+    const nextUnlockedOrder =
+      insertPosition === 'top' ? [movedSlot, ...unlockedTargetLives] : [...unlockedTargetLives, movedSlot];
+
+    const assignments = assignUnlockedLiveTimes(nextUnlockedOrder, lockedTargetLives);
+    const patchMap = new Map();
+
+    assignments.forEach(({ slot, nextTimeWindow }) => {
+      const sId = Number(slot.id);
+      const isMoved = sId === movedId;
+      const dateChanged = isMoved && targetDateKey !== sourceDateKey;
+      const timeChanged = (slot.time_window || '') !== nextTimeWindow;
+
+      if (!dateChanged && !timeChanged) return;
+
+      patchMap.set(sId, {
+        ...(dateChanged ? { planned_date: targetDateKey, planned_date_str: targetDateKey } : {}),
+        time_window: nextTimeWindow,
+      });
+    });
+
+    if (patchMap.size === 0) return;
+    stageSlotDraftUpdates(patchMap);
+  };
+
+  const handleModalLiveReorder = (draggedId, targetId, position, dateKey, dayPosts) => {
+    setModalDraggedSlotId(null);
+    setModalDropTarget(null);
+    if (!draggedId || !targetId || Number(draggedId) === Number(targetId)) return;
+
+    const allDayLives = sortDaySlots(
+      (masterSlotsPool || []).filter(
+        (s) => (s.planned_date_str || '') === dateKey && isLiveContentType(s.content_type)
+      )
+    );
+
+    const draggedSlot = allDayLives.find((s) => Number(s.id) === Number(draggedId));
+    if (!draggedSlot) return;
+
+    const remainingAll = allDayLives.filter((s) => Number(s.id) !== Number(draggedId));
+    const targetIdx = remainingAll.findIndex((s) => Number(s.id) === Number(targetId));
+    if (targetIdx === -1) return;
+
+    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+    const reorderedAll = [
+      ...remainingAll.slice(0, insertIdx),
+      draggedSlot,
+      ...remainingAll.slice(insertIdx),
+    ];
+
+    const lockedLives = [];
+    const unlockedOrdered = [];
+    reorderedAll.forEach((s) => {
+      const disp = resolveSlotDisplay(s, dateKey, todayKey, dayPosts);
+      if (isSlotLocked(s, disp)) {
+        lockedLives.push(s);
+      } else {
+        unlockedOrdered.push(s);
+      }
+    });
+
+    const assignments = assignUnlockedLiveTimes(unlockedOrdered, lockedLives);
+    const patchMap = new Map();
+
+    assignments.forEach(({ slot, nextTimeWindow }) => {
+      if ((slot.time_window || '') === nextTimeWindow) return;
+      patchMap.set(Number(slot.id), { time_window: nextTimeWindow });
+    });
+
+    if (patchMap.size === 0) return;
+    stageSlotDraftUpdates(patchMap);
+  };
 
   // Helper to get clean, deduplicated post label & time
   const getPostCleanLabel = (p) => {
@@ -623,20 +919,18 @@ export const BrandCalendarPage = () => {
         </div>
 
         <div className="planner-header-actions">
-          <a
-            href="/K-FREE_October_2026_Schedule.pdf"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="planner-btn-secondary brand-cal-export-btn"
-            title="Download or Print PDF Calendar"
+          <Button
+            variant="outline"
+            icon={<Download size={15} />}
+            onClick={() => runWithUnsavedGuard('exporting schedules', () => setIsScheduleExportOpen(true))}
           >
-            <Download size={15} /> Export PDF
-          </a>
+            Export Schedule
+          </Button>
 
           <Button
             variant="primary"
             icon={<Plus size={16} />}
-            onClick={() => setIsModalOpen(true)}
+            onClick={() => runWithUnsavedGuard('opening Plan Brand Blueprint', () => setIsModalOpen(true))}
           >
             Plan Brand Blueprint
           </Button>
@@ -727,7 +1021,7 @@ export const BrandCalendarPage = () => {
         calendarSlots={calendarSlots}
         missionBrands={missionBrands}
         onSelectBrand={(bId) => setSelectedBrandId(String(bId))}
-        onOpenBlueprint={() => setIsModalOpen(true)}
+        onOpenBlueprint={() => runWithUnsavedGuard('opening Plan Brand Blueprint', () => setIsModalOpen(true))}
       />
 
       {/* ====================================================================
@@ -756,23 +1050,69 @@ export const BrandCalendarPage = () => {
             const isCurrentMonth = cell.isCurrentMonth;
             const isToday = cell.dateKey === todayKey;
 
-            const filteredSlots = daySlots.filter((slot) => {
-              const isSlotMissed = slot.slot_status === 'missed' || slot.computed_status === 'missed';
-              const slotLinked = slot.linked_post || (!isSlotMissed ? findMatchingPostForSlot(slot, dayPosts) : null);
-              const completed = !isSlotMissed && (slot.computed_status === 'completed' || slotLinked?.status === 'published');
-              if (missionStatusFilter === 'completed') return completed;
-              if (missionStatusFilter === 'pending') return !completed;
-              return true;
-            });
+            const filteredSlots = sortDaySlots(
+              daySlots.filter((slot) => {
+                const isSlotMissed = slot.slot_status === 'missed' || slot.computed_status === 'missed';
+                const slotLinked = slot.linked_post || (!isSlotMissed ? findMatchingPostForSlot(slot, dayPosts) : null);
+                const completed = !isSlotMissed && (slot.computed_status === 'completed' || slotLinked?.status === 'published');
+                if (missionStatusFilter === 'completed') return completed;
+                if (missionStatusFilter === 'pending') return !completed;
+                return true;
+              })
+            );
 
             const hasEmptySlot = filteredSlots.some(
               (s) => s.computed_status === 'planned' || (!s.linked_post && s.slot_status === 'planned')
             );
+            const isDropTarget = gridDropTarget?.dateKey === cell.dateKey;
+            const dragIsLive = isLiveContentType(draggedSlotInfo?.slot?.content_type);
 
             return (
               <div
                 key={idx}
-                className={`brand-cal-day-cell ${!isCurrentMonth ? 'is-other-month' : ''} ${isToday && isCurrentMonth ? 'is-today' : ''} ${hasEmptySlot ? 'has-empty-slot' : ''}`}
+                className={`brand-cal-day-cell ${!isCurrentMonth ? 'is-other-month' : ''} ${isToday && isCurrentMonth ? 'is-today' : ''} ${hasEmptySlot ? 'has-empty-slot' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
+                onDragOver={(e) => {
+                  if (!draggedSlotInfo?.slot || !isCurrentMonth) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+
+                  let nextInsertPos = 'bottom';
+                  if (dragIsLive) {
+                    const liveEls = e.currentTarget.querySelectorAll('[data-slot-live="true"]');
+                    if (!liveEls || liveEls.length === 0) {
+                      nextInsertPos = 'top';
+                    } else {
+                      const firstRect = liveEls[0].getBoundingClientRect();
+                      const lastRect = liveEls[liveEls.length - 1].getBoundingClientRect();
+                      const midY = (firstRect.top + lastRect.bottom) / 2;
+                      nextInsertPos = e.clientY <= midY ? 'top' : 'bottom';
+                    }
+                  }
+
+                  if (
+                    gridDropTarget?.dateKey !== cell.dateKey ||
+                    gridDropTarget?.insertPosition !== nextInsertPos
+                  ) {
+                    setGridDropTarget({ dateKey: cell.dateKey, insertPosition: nextInsertPos });
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (gridDropTarget?.dateKey === cell.dateKey && !e.currentTarget.contains(e.relatedTarget)) {
+                    setGridDropTarget(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (!isCurrentMonth || !draggedSlotInfo?.slot) {
+                    setDraggedSlotInfo(null);
+                    setGridDropTarget(null);
+                    return;
+                  }
+                  const insertPos = gridDropTarget?.dateKey === cell.dateKey
+                    ? gridDropTarget.insertPosition
+                    : 'bottom';
+                  handleGridCellDrop(cell.dateKey, insertPos);
+                }}
                 onClick={() => {
                   if (!isCurrentMonth) return;
                   setSelectedDayDetail({
@@ -838,9 +1178,18 @@ export const BrandCalendarPage = () => {
                     const hasOverflow = filteredSlots.length > 5;
                     const visibleSlots = hasOverflow ? filteredSlots.slice(0, 4) : filteredSlots;
                     const remainingCount = hasOverflow ? filteredSlots.length - 4 : 0;
+                    const visibleLiveCount = visibleSlots.filter((s) => isLiveContentType(s.content_type)).length;
+                    const showTopDropLine =
+                      isDropTarget && dragIsLive && gridDropTarget?.insertPosition === 'top';
+                    const showBottomLiveDropLine =
+                      isDropTarget &&
+                      dragIsLive &&
+                      gridDropTarget?.insertPosition === 'bottom' &&
+                      visibleLiveCount > 0;
 
                     return (
                       <>
+                        {showTopDropLine && <div className="brand-cal-drop-indicator" />}
                         {visibleSlots.map((slot, sIdx) => {
                           const {
                             typeInfo,
@@ -853,6 +1202,12 @@ export const BrandCalendarPage = () => {
                             statusSummary,
                           } = resolveSlotDisplay(slot, cell.dateKey, todayKey, dayPosts);
 
+                          const slotLocked = isSlotLocked(slot, { linked, isCompleted, isCompensated });
+                          const canDragCard = !slotLocked && !isReordering;
+                          const isBeingDragged = Number(draggedSlotInfo?.slot?.id) === Number(slot.id);
+                          const isDraftModified = Boolean(pendingSlotDrafts[Number(slot.id)]);
+                          const slotIsLive = isLiveContentType(slot.content_type);
+
                           const bId = String(slot.brand_id || '');
                           const bName = (slot.brand_name || '').toLowerCase().trim();
                           const brandLogo =
@@ -864,21 +1219,42 @@ export const BrandCalendarPage = () => {
                             null;
 
                           return (
-                            <div
-                              key={`slot-${slot.id || sIdx}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedDayDetail({
-                                  dateKey: cell.dateKey,
-                                  dayNumber: cell.dayNumber,
-                                  slots: filteredSlots,
-                                  posts: dayPosts,
-                                });
-                                setDayModalTab('targets');
-                              }}
-                              className={`brand-cal-slot-card ${stateClass}`}
-                              title={`View Day Schedule & Manage Actions for ${slot.brand_name} (${statusSummary})`}
-                            >
+                            <React.Fragment key={`slot-${slot.id || sIdx}`}>
+                              <div
+                                data-slot-live={slotIsLive ? 'true' : 'false'}
+                                draggable={canDragCard}
+                                onDragStart={(e) => {
+                                  if (!canDragCard) {
+                                    e.preventDefault();
+                                    return;
+                                  }
+                                  e.stopPropagation();
+                                  isDraggingCardRef.current = true;
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', String(slot.id));
+                                  setDraggedSlotInfo({ slot, sourceDateKey: cell.dateKey });
+                                }}
+                                onDragEnd={() => {
+                                  setDraggedSlotInfo(null);
+                                  setGridDropTarget(null);
+                                  setTimeout(() => {
+                                    isDraggingCardRef.current = false;
+                                  }, 0);
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isDraggingCardRef.current) return;
+                                  setSelectedDayDetail({
+                                    dateKey: cell.dateKey,
+                                    dayNumber: cell.dayNumber,
+                                    slots: filteredSlots,
+                                    posts: dayPosts,
+                                  });
+                                  setDayModalTab('targets');
+                                }}
+                                className={`brand-cal-slot-card ${stateClass} ${slotLocked ? 'is-drag-locked' : 'is-draggable'} ${isBeingDragged ? 'is-dragging' : ''} ${isDraftModified ? 'is-draft-modified' : ''}`}
+                                title={`${slot.brand_name || 'Brand'} · ${typeInfo.label}${slot.time_window ? ` (${slot.time_window})` : ''} (${statusSummary})${isDraftModified ? ' · Unsaved move' : ''}${slotLocked ? ' — Locked' : ' — Drag to move'}`}
+                              >
                               <div className="brand-cal-slot-main">
                                 {typeInfo.icon && (
                                   <typeInfo.icon
@@ -905,6 +1281,19 @@ export const BrandCalendarPage = () => {
                               </div>
 
                               <div className="brand-cal-slot-status-wrap">
+                                {slotIsLive && (() => {
+                                  const shiftCode = getCompactLiveShiftCode(slot.time_window);
+                                  if (!shiftCode) return null;
+                                  return (
+                                    <span
+                                      className="brand-cal-live-shift-badge"
+                                      title={slot.time_window || shiftCode}
+                                    >
+                                      {shiftCode}
+                                    </span>
+                                  );
+                                })()}
+
                                 {isCompensated && (
                                   <Sparkles
                                     size={12}
@@ -950,7 +1339,11 @@ export const BrandCalendarPage = () => {
                                   />
                                 )}
                               </div>
-                            </div>
+                              </div>
+                              {showBottomLiveDropLine && sIdx === visibleLiveCount - 1 && (
+                                <div className="brand-cal-drop-indicator" />
+                              )}
+                            </React.Fragment>
                           );
                         })}
 
@@ -997,23 +1390,28 @@ export const BrandCalendarPage = () => {
       {/* Day Detail Modal */}
       <Modal
         isOpen={Boolean(selectedDayDetail)}
-        onClose={() => setSelectedDayDetail(null)}
+        onClose={() => {
+          setSelectedDayDetail(null);
+          setModalDraggedSlotId(null);
+          setModalDropTarget(null);
+        }}
         size="md"
       >
         {selectedDayDetail && (() => {
-          // Dynamic Single Source of Truth: derive directly from live itemsByDate and merge with local optimistic state
+          // Dynamic Single Source of Truth: derive directly from live itemsByDate (includes pendingSlotDrafts)
           const liveData = itemsByDate.get(selectedDayDetail.dateKey);
-          const rawSlots = (liveData?.slots && liveData.slots.length > 0)
-            ? liveData.slots
+          const currentPosts = liveData ? liveData.posts : (selectedDayDetail.posts || []);
+          const rawSlots = liveData
+            ? liveData.slots.filter((slot) => {
+                const isSlotMissed = slot.slot_status === 'missed' || slot.computed_status === 'missed';
+                const slotLinked = slot.linked_post || (!isSlotMissed ? findMatchingPostForSlot(slot, currentPosts) : null);
+                const completed = !isSlotMissed && (slot.computed_status === 'completed' || slotLinked?.status === 'published');
+                if (missionStatusFilter === 'completed') return completed;
+                if (missionStatusFilter === 'pending') return !completed;
+                return true;
+              })
             : (selectedDayDetail.slots || []);
-          const modalOverrides = selectedDayDetail.slots || [];
-          const currentSlots = rawSlots.map((baseSlot) => {
-            const override = modalOverrides.find((o) => Number(o.id) === Number(baseSlot.id));
-            return override ? { ...baseSlot, ...override } : baseSlot;
-          });
-          const currentPosts = (liveData?.posts && liveData.posts.length > 0)
-            ? liveData.posts
-            : (selectedDayDetail.posts || []);
+          const currentSlots = sortDaySlots(rawSlots);
 
           const brandPosts = currentPosts.filter(
             (p) => p.brand_id || currentSlots.some((s) => s.linked_post?.id === p.id)
@@ -1102,13 +1500,91 @@ export const BrandCalendarPage = () => {
 
                           const IconComp = typeInfo.icon;
                           const isActiveState = isCompleted || isCompensated || isScheduled || isMissed;
+                          const slotIsLive = isLiveContentType(slot.content_type);
+                          const slotLocked = isSlotLocked(slot, { linked, isCompleted, isCompensated });
+                          const canDragInModal = slotIsLive && !slotLocked && !isReordering;
+                          const isModalDragging = Number(modalDraggedSlotId) === Number(slot.id);
+                          const isModalDraftModified = Boolean(pendingSlotDrafts[Number(slot.id)]);
+                          const isModalDropBefore =
+                            modalDropTarget?.targetSlotId === slot.id &&
+                            modalDropTarget?.position === 'before';
+                          const isModalDropAfter =
+                            modalDropTarget?.targetSlotId === slot.id &&
+                            modalDropTarget?.position === 'after';
 
                           return (
                             <div
                               key={`modal-slot-${slot.id || sIdx}`}
-                              className={`brand-cal-modal-slot ${stateClass}`}
+                              draggable={canDragInModal}
+                              onDragStart={(e) => {
+                                if (!canDragInModal) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', String(slot.id));
+                                setModalDraggedSlotId(slot.id);
+                              }}
+                              onDragOver={(e) => {
+                                if (!modalDraggedSlotId || !slotIsLive) return;
+                                if (Number(modalDraggedSlotId) === Number(slot.id)) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const position = e.clientY <= rect.top + rect.height / 2 ? 'before' : 'after';
+                                if (
+                                  modalDropTarget?.targetSlotId !== slot.id ||
+                                  modalDropTarget?.position !== position
+                                ) {
+                                  setModalDropTarget({ targetSlotId: slot.id, position });
+                                }
+                              }}
+                              onDragLeave={(e) => {
+                                if (modalDropTarget?.targetSlotId === slot.id && !e.currentTarget.contains(e.relatedTarget)) {
+                                  setModalDropTarget(null);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                if (!modalDraggedSlotId || !slotIsLive) {
+                                  setModalDraggedSlotId(null);
+                                  setModalDropTarget(null);
+                                  return;
+                                }
+                                const pos =
+                                  modalDropTarget?.targetSlotId === slot.id
+                                    ? modalDropTarget.position
+                                    : 'after';
+                                handleModalLiveReorder(
+                                  modalDraggedSlotId,
+                                  slot.id,
+                                  pos,
+                                  selectedDayDetail.dateKey,
+                                  currentPosts
+                                );
+                              }}
+                              onDragEnd={() => {
+                                setModalDraggedSlotId(null);
+                                setModalDropTarget(null);
+                              }}
+                              className={`brand-cal-modal-slot ${stateClass} ${canDragInModal ? 'is-modal-draggable' : ''} ${isModalDragging ? 'is-modal-dragging' : ''} ${isModalDropBefore ? 'is-drop-before' : ''} ${isModalDropAfter ? 'is-drop-after' : ''} ${isModalDraftModified ? 'is-draft-modified' : ''}`}
                             >
                               <div className="brand-cal-modal-slot-left">
+                                {slotIsLive && (canDragInModal ? (
+                                  <span
+                                    className="brand-cal-modal-drag-handle"
+                                    title="Drag up or down to change Live time slot"
+                                  >
+                                    <GripVertical size={14} />
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="brand-cal-modal-lock-icon"
+                                    title="Completed or linked Live — locked"
+                                  >
+                                    <Lock size={12} />
+                                  </span>
+                                ))}
                                 {(isCompleted || isCompensated) && thumbUrl ? (
                                   <div className="brand-cal-modal-thumb-wrap">
                                     <SafeImage
@@ -1463,14 +1939,59 @@ export const BrandCalendarPage = () => {
                 )}
               </Modal.Body>
 
-              <Modal.Footer>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setSelectedDayDetail(null)}
-                >
-                  Close
-                </Button>
+              <Modal.Footer
+                style={
+                  hasPendingChanges
+                    ? { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }
+                    : undefined
+                }
+              >
+                {hasPendingChanges ? (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12px', fontWeight: 700, color: '#1d4ed8' }}>
+                      <span className="brand-cal-save-bar-dot" />
+                      <span>
+                        {pendingChangesList.length} unsaved{' '}
+                        {pendingChangesList.length === 1 ? 'change' : 'changes'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={isReordering}
+                        onClick={handleDiscardDrafts}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        loading={isReordering}
+                        disabled={isReordering}
+                        onClick={handleSaveDrafts}
+                      >
+                        Save Changes
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isReordering}
+                        onClick={() => setSelectedDayDetail(null)}
+                      >
+                        Close
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSelectedDayDetail(null)}
+                  >
+                    Close
+                  </Button>
+                )}
               </Modal.Footer>
             </>
           );
@@ -1593,6 +2114,107 @@ export const BrandCalendarPage = () => {
           </Button>
         </Modal.Footer>
       </Modal>
+
+      {/* Unsaved Draft Confirmation Modal before leaving/refreshing/switching month */}
+      <Modal
+        isOpen={Boolean(unsavedNavConfirm)}
+        onClose={() => !isReordering && setUnsavedNavConfirm(null)}
+        size="sm"
+      >
+        <Modal.Header
+          title="Unsaved Schedule Changes"
+          description={`You have ${pendingChangesList.length} unsaved calendar ${pendingChangesList.length === 1 ? 'change' : 'changes'}.`}
+          onClose={() => !isReordering && setUnsavedNavConfirm(null)}
+        />
+        <Modal.Body>
+          <p style={{ fontSize: '13.5px', color: '#334155', lineHeight: 1.5, margin: 0 }}>
+            Do you want to save or discard your pending calendar changes before{' '}
+            <strong>{unsavedNavConfirm?.label || 'continuing'}</strong>?
+          </p>
+        </Modal.Body>
+        <Modal.Footer style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' }}>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isReordering}
+            onClick={() => setUnsavedNavConfirm(null)}
+          >
+            Keep Editing
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isReordering}
+            onClick={() => {
+              const nextAction = unsavedNavConfirm?.action;
+              setUnsavedNavConfirm(null);
+              handleDiscardDrafts();
+              if (nextAction) nextAction();
+            }}
+          >
+            Discard Changes
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={isReordering}
+            disabled={isReordering}
+            onClick={async () => {
+              const nextAction = unsavedNavConfirm?.action;
+              const ok = await handleSaveDrafts();
+              if (ok) {
+                setUnsavedNavConfirm(null);
+                if (nextAction) nextAction();
+              }
+            }}
+          >
+            Save & Continue
+          </Button>
+        </Modal.Footer>
+      </Modal>
+
+      {/* Floating Bottom Save / Cancel Bar for Staged Drag-and-Drop Changes */}
+      {hasPendingChanges && !selectedDayDetail && (
+        <div className="brand-cal-save-bar" role="region" aria-label="Unsaved schedule changes">
+          <div className="brand-cal-save-bar-info">
+            <span className="brand-cal-save-bar-dot" />
+            <span>
+              <strong>{pendingChangesList.length}</strong> unsaved schedule{' '}
+              {pendingChangesList.length === 1 ? 'change' : 'changes'}
+            </span>
+          </div>
+          <div className="brand-cal-save-bar-actions">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isReordering}
+              onClick={handleDiscardDrafts}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={isReordering}
+              disabled={isReordering}
+              onClick={handleSaveDrafts}
+            >
+              Save Changes
+            </Button>
+          </div>
+        </div>
+      )}
+      {/* Client Schedule Print & Separate PDF Export Studio */}
+      <ScheduleExportModal
+        isOpen={isScheduleExportOpen}
+        onClose={() => setIsScheduleExportOpen(false)}
+        monthNumber={monthNumber}
+        yearNumber={yearNumber}
+        selectedBrandId={selectedBrandId}
+        brands={brands}
+        brandLogoMap={brandLogoMap}
+        slots={masterSlotsPool}
+      />
     </div>
   );
 };

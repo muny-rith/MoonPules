@@ -41,6 +41,7 @@ import { Select, Input, Button } from '../../../shared/components/ui';
 import { resolveAllMediaUrls, isVideoMedia } from '../../../shared/utils/mediaUrl';
 import { getFacebookPostUrl } from '../../../shared/utils/facebookUrl';
 import { useUrlFilters } from '../../../shared/hooks/useUrlFilters';
+import { formatTimeWindowChip } from '../../../shared/utils/liveTimeWindows';
 import '../planner.css';
 
 // Helper to get local date key "YYYY-MM-DD"
@@ -1340,7 +1341,7 @@ export const PlannerPage = () => {
                       const badge = getSlotBadgeStyle(slot.content_type);
                       const isMissed = slot.computed_status === 'missed' || cell.dateKey < todayKey;
                       const timeStr = slot.time_window
-                        ? slot.time_window.split('-')[0].trim()
+                        ? formatTimeWindowChip(slot.time_window)
                         : isMissed
                           ? 'Missed'
                           : 'Plan';

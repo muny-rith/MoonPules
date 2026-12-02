@@ -113,36 +113,42 @@ export const useUrlFilters = (
     });
   }, [searchParams, getParamFromUrl]);
 
-  // Push filter changes into URL searchParams
+  // Push filter changes into URL searchParams using functional updater so
+  // back-to-back updates in the same event tick never clobber one another
   const pushParamsToUrl = useCallback(
     (newFilters, shouldResetPage = false) => {
-      const nextParams = new URLSearchParams(searchParams);
+      setSearchParams(
+        (prevParams) => {
+          const nextParams = new URLSearchParams(prevParams);
 
-      for (const [key, rawValue] of Object.entries(newFilters)) {
-        const value = unwrapFilterValue(rawValue);
-        const defaultVal = defaultFiltersRef.current[key];
-        const isDefault =
-          value === defaultVal ||
-          value === '' ||
-          value === null ||
-          value === undefined ||
-          value === '[object Object]' ||
-          (Array.isArray(value) && value.length === 0);
+          for (const [key, rawValue] of Object.entries(newFilters)) {
+            const value = unwrapFilterValue(rawValue);
+            const defaultVal = defaultFiltersRef.current[key];
+            const isDefault =
+              value === defaultVal ||
+              value === '' ||
+              value === null ||
+              value === undefined ||
+              value === '[object Object]' ||
+              (Array.isArray(value) && value.length === 0);
 
-        if (isDefault) {
-          nextParams.delete(key);
-        } else {
-          nextParams.set(key, String(value));
-        }
-      }
+            if (isDefault) {
+              nextParams.delete(key);
+            } else {
+              nextParams.set(key, String(value));
+            }
+          }
 
-      if (shouldResetPage && pageKey && newFilters[pageKey] === undefined) {
-        nextParams.delete(pageKey);
-      }
+          if (shouldResetPage && pageKey && newFilters[pageKey] === undefined) {
+            nextParams.delete(pageKey);
+          }
 
-      setSearchParams(nextParams, { replace: true });
+          return nextParams;
+        },
+        { replace: true }
+      );
     },
-    [searchParams, setSearchParams, pageKey]
+    [setSearchParams, pageKey]
   );
 
   // Debounced sync for text search keys
@@ -210,12 +216,17 @@ export const useUrlFilters = (
       clearTimeout(debounceTimerRef.current);
     }
     setFiltersState(defaultFiltersRef.current);
-    const nextParams = new URLSearchParams(searchParams);
-    for (const key of Object.keys(defaultFiltersRef.current)) {
-      nextParams.delete(key);
-    }
-    setSearchParams(nextParams, { replace: true });
-  }, [searchParams, setSearchParams]);
+    setSearchParams(
+      (prevParams) => {
+        const nextParams = new URLSearchParams(prevParams);
+        for (const key of Object.keys(defaultFiltersRef.current)) {
+          nextParams.delete(key);
+        }
+        return nextParams;
+      },
+      { replace: true }
+    );
+  }, [setSearchParams]);
 
   return {
     filters,
