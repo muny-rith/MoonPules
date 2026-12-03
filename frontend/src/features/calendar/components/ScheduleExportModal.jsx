@@ -403,12 +403,26 @@ const buildSchedulePages = ({
 
                         if (isLive) {
                           const { range } = formatLiveBadgeParts(s.time_window);
+                          const hasNote = Boolean(showNotes && s.notes);
                           return (
-                            <div key={s.id} className={`sched-card-live ${isMulti ? 'is-compact' : ''}`}>
-                              <div className="sched-card-live-top">
-                                <span>{t.formatLive}</span>
+                            <div
+                              key={s.id}
+                              className={`sched-card-live ${isMulti ? 'is-compact' : ''} ${hasNote ? 'has-note' : ''}`}
+                            >
+                              <div className="sched-card-live-head">
+                                <div className="sched-card-live-top">
+                                  <span>{t.formatLive}</span>
+                                </div>
+                                {range && <div className="sched-card-live-time">{range}</div>}
                               </div>
-                              {range && <div className="sched-card-live-time">{range}</div>}
+                              {hasNote && (
+                                <div
+                                  className={`sched-land-live-note ${isMulti ? 'is-compact' : ''}`}
+                                  title={s.notes}
+                                >
+                                  {s.notes}
+                                </div>
+                              )}
                             </div>
                           );
                         }
@@ -922,26 +936,26 @@ export const ScheduleExportModal = ({
                 </button>
               </div>
 
-              {effectiveLayout === 'sheet' && (
-                <>
-                  <button
-                    type="button"
-                    className={`sched-export-check-pill ${showNotes ? 'is-checked' : ''}`}
-                    onClick={() => setShowNotes((v) => !v)}
-                  >
-                    {showNotes ? <CheckSquare size={14} /> : <Square size={14} />}
-                    <span>Topic / Note</span>
-                  </button>
+              {exportMode !== 'master' && (
+                <button
+                  type="button"
+                  className={`sched-export-check-pill ${showNotes ? 'is-checked' : ''}`}
+                  onClick={() => setShowNotes((v) => !v)}
+                >
+                  {showNotes ? <CheckSquare size={14} /> : <Square size={14} />}
+                  <span>{effectiveLayout === 'calendar' ? 'Live Note' : 'Topic / Note'}</span>
+                </button>
+              )}
 
-                  <button
-                    type="button"
-                    className={`sched-export-check-pill ${showStatus ? 'is-checked' : ''}`}
-                    onClick={() => setShowStatus((v) => !v)}
-                  >
-                    {showStatus ? <CheckSquare size={14} /> : <Square size={14} />}
-                    <span>Show Status</span>
-                  </button>
-                </>
+              {effectiveLayout === 'sheet' && (
+                <button
+                  type="button"
+                  className={`sched-export-check-pill ${showStatus ? 'is-checked' : ''}`}
+                  onClick={() => setShowStatus((v) => !v)}
+                >
+                  {showStatus ? <CheckSquare size={14} /> : <Square size={14} />}
+                  <span>Show Status</span>
+                </button>
               )}
             </div>
           </div>

@@ -62,7 +62,7 @@ Key shared helpers in [liveTimeWindows.js](file:///C:/Users/Panda/Desktop/PERN/M
   - Summary metric cards, compact mini-month calendar overview, and chronological deliverable table with multi-page continuation splitting (`splitPortraitRows`).
 - **Typography & Bilingual Controls:**
   - Configured `.sched-a4-page` and its headings to use `'Battambang'` first for visual consistency across both **English (`EN`)** and **Khmer (`ខ្មែរ`)** exports.
-  - Includes **`Topic / Note`** and **`Show Status`** toggles strictly on **Schedule Sheet** (`effectiveLayout === 'sheet'`; disabled/hidden on **Calendar Grid** and **Master Calendar** so calendar cells stay clean and uniform).
+  - Includes **`Live Note`** toggle on **Calendar Grid** (renders `notes` cleanly below Live cards while keeping Poster/Video cards uniform and `Show Status` disabled) and both **`Topic / Note`** & **`Show Status`** on **Schedule Sheet** (`effectiveLayout === 'sheet'`).
 
 ---
 
